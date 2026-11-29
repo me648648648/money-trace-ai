@@ -234,6 +234,8 @@ venv/
 # 数据库
 data/*.db
 data/*.db-journal
+# 自动备份的数据库副本（含真实账目，绝不入库）
+data/backup/
 
 # 编辑器
 .idea/
