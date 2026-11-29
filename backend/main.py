@@ -15,11 +15,13 @@ v2 · 2026-11-18
 不是路由写错了。等 B、C 合并后逐条联调。
 """
 
+import csv
+import io
 import re
 from datetime import date, timedelta
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -274,6 +276,67 @@ def api_delete(tx_id: int) -> dict:
     if db.delete_row(tx_id) == 0:
         raise HTTPException(status_code=404, detail=f"没有 id={tx_id} 的记录")
     return {"deleted": True, "id": tx_id}
+
+
+_EXPORT_HEADERS = ["日期", "类型", "类别", "金额(元)", "商家", "备注"]
+_TYPE_LABEL = {"expense": "支出", "income": "收入"}
+
+
+def _export_rows(month: str | None) -> list[dict]:
+    """取导出用的全量流水，按 day ASC, id ASC 排好。
+
+    契约 v5 要求走 db.export_rows；C 还没交付时退回到 list_rows 分页，
+    保证 /api/export 在联调期也能用。两者都只读，不写库。
+    """
+    fn = getattr(db, "export_rows", None)
+    if fn is not None:
+        return fn(month=month)
+
+    rows: list[dict] = []
+    offset = 0
+    while True:
+        batch = db.list_rows(limit=500, offset=offset, month=month)
+        rows.extend(batch)
+        if len(batch) < 500:
+            break
+        offset += 500
+    # list_rows 是 day DESC, id DESC；整段反转后才是契约要求的升序。
+    rows.reverse()
+    return rows
+
+
+@app.get("/api/export")
+def api_export(month: str | None = None) -> Response:
+    """导出流水 CSV（契约 v5 第 14 条）。
+
+    month 不传导出整库，传了只导该月；空月份返回 200 + 只有表头。
+    金额在这里由整数分转成元，且只用整数运算，避免浮点误差。
+    """
+    if month is not None:
+        _require_month(month)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(_EXPORT_HEADERS)
+    for row in _export_rows(month):
+        amount = row["amount"]
+        writer.writerow([
+            row["day"],
+            _TYPE_LABEL.get(row["type"], row["type"]),
+            row["category"],
+            f"{amount // 100}.{amount % 100:02d}",
+            row["merchant"],
+            row["note"],
+        ])
+
+    filename = f"ledger-{month}.csv" if month else "ledger-all.csv"
+    # utf-8-sig 的 BOM 让 Excel 认出 UTF-8，否则中文表头会乱码。
+    body = "\ufeff" + buf.getvalue()
+    return Response(
+        content=body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/api/summary")
