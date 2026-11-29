@@ -1,0 +1,26 @@
+@echo off
+chcp 65001 >nul
+title money-trace-ai
+cd /d "%~dp0"
+
+REM 1. 找 Python：优先仓库内 .venv，其次共享 venv，最后系统 python
+set "PY=python"
+if exist "%~dp0.venv\Scripts\python.exe" set "PY=%~dp0.venv\Scripts\python.exe"
+if exist "D:\pycharm\PyCharmMiscProject\project1\.venv\Scripts\python.exe" set "PY=D:\pycharm\PyCharmMiscProject\project1\.venv\Scripts\python.exe"
+
+REM 2. 数据目录和备份目录，不存在就建
+if not exist "data" mkdir "data"
+if not exist "data\backup" mkdir "data\backup"
+
+REM 3. 启动前先备份一次（SQLite 正确备份方式，不是 copy）
+"%PY%" -c "import sqlite3,datetime,pathlib; p=pathlib.Path('data/ledger.db'); p.exists() and (lambda s,d: (s.backup(d), d.close(), s.close()))(sqlite3.connect(str(p)), sqlite3.connect('data/backup/ledger-'+datetime.datetime.now().strftime('%%Y%%m%%d-%%H%%M%%S')+'.db'))"
+
+REM 4. 延迟 3 秒再打开浏览器，避免页面先于服务加载
+start "" cmd /c "timeout /t 3 >nul & start http://127.0.0.1:8000"
+
+REM 5. 前台启动服务；关掉这个窗口就是停服务
+"%PY%" -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+
+echo.
+echo 服务已退出，按任意键关闭窗口。
+pause >nul

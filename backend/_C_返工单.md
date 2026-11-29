@@ -276,3 +276,45 @@ python -c "import inspect, backend.db as d; [print(n, inspect.signature(getattr(
 `/api/categories` 的响应要 `{category, amount, count}`（契约 v2 第 6 条 `/api/categories`），但 `db.category_totals` 只返回 `{类别: 金额}`，13 个函数里**没有**「按类别统计笔数」的函数。
 
 这次先按契约把 `category_totals` 写成只返回金额，**不要**自己加第 14 个函数、也不要偷偷改返回结构——契约只有组长能改。这个缺口组长会定：要么加一个 `category_stats`，要么把 `category_totals` 的返回值扩成带笔数。定了会广播，届时再改。
+---
+
+## 8. v4 补丁：版本化迁移（只加不做，永不删库）
+
+背景：现在的 `init_db()` 只有 `CREATE TABLE IF NOT EXISTS`，表结构一变就只能删库重建。开发期可以，上线后不行。这一节把「迁移」补上，仍然**只改 `backend/db.py`**。
+
+### 8.1 要实现的四样东西
+
+1. 模块级常量 `MIGRATIONS`，形如 `list[tuple[int, str, list[str]]]`：
+   第一条固定是 `(1, "baseline", [建 transactions 的 SQL, 建 budgets 的 SQL])`，SQL 与现在 `init_db()` 里的一字不差。
+
+2. 新增 `migrate()`：
+   - 先读 `PRAGMA user_version`（SQLite 自带的整数版本号，存在库文件里）；
+   - 按顺序执行 `version > current` 的条目；
+   - 每条执行完把 `PRAGMA user_version` 设成该版本号；
+   - 整批包在一个事务里；任何一步失败就回滚并 `raise`，**不许吞异常**。
+
+3. `init_db()` 改成调用 `migrate()`。函数名、签名、返回 `None` 都不变。
+
+4. 迁移前自动备份：库文件已存在且非空时，先用 `sqlite3` 的 `Connection.backup()` 复制到
+   `data/backup/ledger-YYYYMMDD-HHMMSS.db`（目录不存在就建）。空库第一次初始化不需要备份。
+
+### 8.2 三条硬规则
+
+- **只做加法**：只允许 `ALTER TABLE ... ADD COLUMN ... DEFAULT ...`；禁止 DROP COLUMN、改类型、建新表重建。必须改结构时停下来问组长，不许自己发明。
+- **迁移失败就让服务起不来**：带病启动比启动失败更危险，用户会以为数据还在。
+- **不许用删库当迁移**：`unlink(data/ledger.db)` 这类代码一个字都不许有。
+
+### 8.3 自测（输出贴 PR）
+
+1. 空库跑 `init_db()` → `user_version = 1`，两张表都在。
+2. 紧接着再跑一次 → 不报错，版本仍是 1（幂等）。
+3. 手工把 `user_version` 改回 0 再跑 → 仍成功（模拟重放，`IF NOT EXISTS` 保证安全）。
+4. 在**副本库**上插一条流水，临时加一条 `ALTER TABLE budgets ADD COLUMN tmp TEXT NOT NULL DEFAULT ''` 的迁移 → 新列出现、原流水还在、`data/backup/` 下生成了备份文件；验完把这条临时迁移删掉。
+5. 跑 `_check_db.py` 27 项，全过。
+
+### 8.4 完成标准
+
+- [ ] 只改了 `backend/db.py`；没动 `main.py` / `contract.py`。
+- [ ] 8.3 五条输出贴进 PR。
+- [ ] PR 描述写明「迁移是加法，旧代码在新库上仍可运行」。
+- [ ] 以后加列 = 新版本号 + 一条迁移；发布顺序固定为「先合并含迁移的 PR，再合并使用新列的 PR」。
