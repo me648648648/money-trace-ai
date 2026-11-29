@@ -41,6 +41,7 @@ UNDERSTOOD_KEYS = ("day", "amount", "type", "category", "merchant")
 _ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 _MAX_IMAGE_BYTES = 5 * 1024 * 1024      # 与 main.py 的 MAX_RECEIPT_BYTES 一致
 _MAX_ANSWER_CHARS = 120
+_MAX_QUESTION_CHARS = 200
 _MAX_CHAT_CONTEXT_CATEGORIES = 12
 _CHAT_ACTIONS = ("query", "record", "chat")
 
@@ -48,6 +49,9 @@ _DASHED_DAY_RE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})")
 _MONEY_RE = re.compile(r"(\d{1,7})(?:\.(\d{1,2}))?")
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+_DATE_SEGMENT_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_YUAN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*元")
+_COUNT_RE = re.compile(r"(\d+)\s*(?:笔|条)")
 _DATE_WORD_RE = re.compile(
     r"(?:周[一二三四五六日天]|星期[一二三四五六日天]|上上?周|下下周?|月底|月初|去年|今年|明年)"
 )
@@ -964,14 +968,30 @@ def _numbers(text) -> set:
     return values
 
 
+def _allowed_answer_numbers(fallback: str) -> set:
+    """v4 第四节：允许集合只从 fallback 的「金额 / 笔数」里抽。
+
+    先把日期段（YYYY-MM-DD）整体剔除，避免 2026-11-30 里的 30 被当成金额；
+    金额只认「xx 元」，笔数只认「x 笔 / x 条」。
+    """
+    text = _DATE_SEGMENT_RE.sub(" ", fallback or "")
+    allowed = set()
+    for pattern in (_YUAN_RE, _COUNT_RE):
+        for match in pattern.findall(text):
+            try:
+                allowed.add(Decimal(match))
+            except InvalidOperation:
+                continue
+    return allowed
+
+
 def _numbers_allowed(answer: str, fallback: str, data) -> bool:
-    """回答里的每个数字都必须出现在规则答案里，否则判为编造。
+    """回答里的每个数字都必须来自规则答案的金额/笔数，否则判为编造。
 
     只认 fallback 不认 data：data 里金额的单位是「分」，放进来会允许
-    「12000 元」这种差 100 倍的写法；规则答案里的数字已经覆盖了区间、金额、
-    笔数和排行，模型改写时不需要新的数字。
+    「12000 元」这种差 100 倍的写法。
     """
-    allowed = _numbers(fallback)
+    allowed = _allowed_answer_numbers(fallback)
     if not allowed:
         return not _numbers(answer)
     return _numbers(answer) <= allowed
@@ -1011,6 +1031,9 @@ def compose_answer(question, parsed, data, fallback, *, config=None, client=None
     config_value = config
     try:
         if not isinstance(fallback, str) or not fallback.strip():
+            return fallback
+        if isinstance(question, str) and len(question) > _MAX_QUESTION_CHARS:
+            # 超长输入不送模型，直接用规则答案
             return fallback
         config_value = config or load_config()
         if (
@@ -1091,6 +1114,9 @@ def plan_chat(question, context, *, today=None, config=None, client=None):
     """
     if not isinstance(question, str) or not question.strip():
         raise AIError("question 不能为空")
+    question = question.strip()
+    if len(question) > _MAX_QUESTION_CHARS:
+        raise AIError(f"question 超过 {_MAX_QUESTION_CHARS} 字，不进入模型")
 
     config_value = config or load_config()
     if not config_value.enabled:
@@ -1106,7 +1132,7 @@ def plan_chat(question, context, *, today=None, config=None, client=None):
     started = time.perf_counter()
     try:
         raw = client_value.chat(
-            _chat_plan_messages(question.strip(), chat_context, today_d),
+            _chat_plan_messages(question, chat_context, today_d),
             json_mode=config_value.json_mode,
             max_tokens=80,
         )
