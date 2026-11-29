@@ -541,6 +541,8 @@ function answerCard(entry,amountKey='home-answer-'+entry.question){
  const data=entry.result;
  if(!data)return '<section class="answer answer-loading" role="status">正在查找账本记录…</section>';
  if(data.kind==='failed')return `<section class="answer" role="alert"><p>${escape(data.text||'查账暂时失败。')}</p>${button('ask','重试','next','plain',`data-question="${escape(entry.question)}"`)}</section>`;
+ if(data.kind==='chat')return `<section class="answer"><p>${escape(data.answer||'没太听懂，可以换个说法。')}</p></section>`;
+ if(data.kind==='draft')return `<section class="answer"><p>${escape(data.answer||'已生成记账草稿，请到首页核对。')}</p>${button('draft-to-home','去首页记账','next','plain',`data-question="${escape(entry.question)}"`)}</section>`;
  if(data.kind==='budget'||data.kind==='adjust'){
   const rows=data.caps.map(({budget})=>budgetComparison(budget,data.month)).join('');
   return `<section class="answer"><div class="micro inline">${icon('budget',15)} ${monthLabel(data.month)}</div><h3>${escape(data.title)}</h3>
@@ -590,16 +592,7 @@ function resolveMonth(question,fallback=state.month){
  if(/本月|这个月|这月|最近\s*(30|三十)\s*天/.test(question))return thisMonth();
  return fallback;
 }
-async function requestAnswer(question,month){
- if(isBudgetQuestion(question)){
-  const target=resolveMonth(question,month);
-  await refreshMonth(target);
-  const result=queryBudget(question,target);
-  if(/最近\s*(30|三十)\s*天/.test(question))result.text='预算按自然月设置，以下为'+monthLabel(target)+'的预算。';
-  return result;
- }
- const scoped=question.replace(/所选月份/g,month.replace('-','年')+'月');
- const result=await api('/api/query',{method:'POST',body:JSON.stringify({question:scoped})});
+function validateQueryResult(result){
  if(typeof result.answer!=='string'||!result.data||!validLedgerDate(result.understood?.from)||!validLedgerDate(result.understood?.to)
   ||!['sum','count','ranking'].includes(result.understood.metric))throw new Error('查账响应字段与接口契约不符。');
  if(!['expense','income'].includes(result.understood.type))throw new Error('查账收支类型与接口契约不符。');
@@ -612,7 +605,46 @@ async function requestAnswer(question,month){
  }else if(!Number.isSafeInteger(result.data.amount)||result.data.amount<0||!Number.isSafeInteger(result.data.count)||result.data.count<0){
   throw new Error('查账金额或笔数与接口契约不符。');
  }
- return {...result,kind:'api'};
+ return result;
+}
+function guardQueryAnswer(answer,data){
+ if(!Number.isSafeInteger(data?.amount))return answer;
+ const amounts=[...answer.matchAll(/(\d+(?:\.\d+)?)\s*元/g)];
+ if(amounts.some(match=>Math.round(Number(match[1])*100)!==data.amount))return '统计结果以卡片数字为准，可重新提问。';
+ return answer;
+}
+async function askApi(question,month){
+ const result=await api('/api/chat',{method:'POST',body:JSON.stringify({question,month})});
+ if(!result||typeof result!=='object'||!['query','draft','chat'].includes(result.kind)){
+  notify('服务返回了未知的聊天结果类型，已按普通提示处理。');
+  return {kind:'chat',answer:'服务返回格式异常，请稍后重试。'};
+ }
+ if(result.kind==='query'){
+  const query=validateQueryResult(result);
+  return {...query,answer:guardQueryAnswer(query.answer,query.data),kind:'query'};
+ }
+ if(result.kind==='draft'){
+  if(typeof result.answer!=='string'||!Array.isArray(result.drafts)||!result.drafts.length)throw new Error('记账草稿响应与接口契约不符。');
+  return {...result,drafts:result.drafts.map(item=>parseShapeToDraft(item,'记账草稿')),kind:'draft'};
+ }
+ if(typeof result.answer!=='string'||!result.answer.trim())throw new Error('聊天响应与接口契约不符。');
+ return {kind:'chat',answer:result.answer};
+}
+async function requestQueryAnswer(question,month){
+ /* Kept as the direct /api/query debug/rollback path; UI chat now uses /api/chat. */
+ const result=await api('/api/query',{method:'POST',body:JSON.stringify({question})});
+ return {...validateQueryResult(result),kind:'query'};
+}
+async function requestAnswer(question,month){
+ if(isBudgetQuestion(question)){
+  const target=resolveMonth(question,month);
+  await refreshMonth(target);
+  const result=queryBudget(question,target);
+  if(/最近\s*(30|三十)\s*天/.test(question))result.text='预算按自然月设置，以下为'+monthLabel(target)+'的预算。';
+  return result;
+ }
+ const scoped=question.replace(/所选月份/g,month.replace('-','年')+'月');
+ return askApi(scoped,month);
 }
 async function ask(question){
  const clean=question.trim();
@@ -773,7 +805,7 @@ function refreshAnswers(){
  const entries=[...state.messages];
  if(state.homeChat.mode==='query')entries.push(state.homeChat);
  for(const entry of entries){
-  if(!entry.result||entry.result.kind==='failed')continue;
+  if(!entry.result||['failed','chat','draft'].includes(entry.result.kind))continue;
   if(isBudgetQuestion(entry.question)){
    const month=entry.result.month||resolveMonth(entry.question,entry.month);
    entry.result=queryBudget(entry.question,month);
@@ -837,6 +869,7 @@ const actions={
  'home-manual':()=>openEditor(null,'manual'),
  'home-edit-text':()=>{if(!state.homeChat.saving){state.homeChat.mode='input';renderHomeChat();focusHomeChat();}},
  'home-saved':()=>{const saved=state.homeChat.saved;state.month=saved.month;state.filters={category:'all',type:'all',query:'',ids:saved.ids};navigate('transactions');},
+ 'draft-to-home':el=>{state.homeChat={text:'',mode:'input'};navigate('home');fillHomeChat(el.dataset.question||'');},
  'close-dialog':()=>dialog.close(),
  'open-budget':()=>navigate('budget'),
  'open-answer-budget':async el=>{if(await setMonth(el.dataset.month))navigate('budget');},
@@ -935,8 +968,12 @@ function homeChatContent(){
   <p class="home-chat-question">${escape(chat.question)}</p>
   ${answerCard(chat)}
  </div>`:'';
+ const chatAnswer=chat.mode==='chat'?`<div class="home-chat-reply" tabindex="-1" aria-live="polite">
+   <p class="home-chat-question">${escape(chat.question)}</p>
+   <section class="answer"><p>${escape(chat.answer)}</p></section>
+  </div>`:'';
  const saved=chat.mode==='saved'?homeSavedCard(chat.saved):'';
- return `${query}${saved}
+ return `${query}${chatAnswer}${saved}
   <form id="home-chat-form" class="home-chat-composer" aria-busy="${busy}">
    <textarea id="home-chat-text" name="message" rows="2" maxlength="240" aria-label="用一句话记账或查账" placeholder="用一句话记账，或问问你的账" required ${busy?'readonly':''}>${escape(chat.text)}</textarea>
    <button class="home-chat-send" type="submit" aria-label="发送" ${busy?'disabled':''}>${icon('income',22)}</button>
@@ -1043,12 +1080,10 @@ async function submitHomeChat(message){
  }
 }
 async function resolveHomeChat({text:clean,month}){
- if(/多少|几笔|哪[些类个项]|最多|排行|明细|查[查一下]?|统计|有没有|吗|[？?]|为什么|分析|调整|预算|限额|超支/.test(clean)){
-  return {text:'',mode:'query',question:clean,month,result:await requestAnswer(clean,month)};
- }
- const drafts=[];
- for(const part of clean.split(/[，,、；;\n]+/).map(value=>value.trim()).filter(Boolean))drafts.push(await parseDraft(part));
- return drafts.length?{text:clean,mode:'draft',drafts,completed:0,savedIds:[]}:{text:clean,mode:'input'};
+ const result=await requestAnswer(clean,month);
+ if(result.kind==='draft')return {text:clean,mode:'draft',drafts:result.drafts,answer:result.answer,completed:0,savedIds:[]};
+ if(result.kind==='chat')return {text:'',mode:'chat',question:clean,answer:result.answer};
+ return {text:'',mode:'query',question:clean,month,result};
 }
 async function saveHomeDraft(form){
  const chat=state.homeChat;
