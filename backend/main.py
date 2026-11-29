@@ -27,6 +27,13 @@ from fastapi.staticfiles import StaticFiles
 from backend import db, parser
 from backend.ai import AIError, compose_answer, maybe_fill, ocr_receipt
 
+# v4 新增：意图路由入口。AI 负责人还没交 plan_chat 时这条 import 会失败；
+# 这里降级成 None，保证服务照常启动（和 db.init_db 的 try 是同一个思路）。
+try:
+    from backend.ai import plan_chat as _plan_chat
+except ImportError:
+    _plan_chat = None
+
 APP_DIR = Path(__file__).resolve().parent.parent
 FRONTEND = APP_DIR / "frontend" / "finora-ai"
 
@@ -63,6 +70,24 @@ async def _on_validation_error(request: Request, exc: RequestValidationError) ->
 
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _DAY_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$")
+
+# v4：问句词表。这张表属于契约第 13 条，改词表视同改契约，要先广播。
+# 它只解决一件事：能靠规则判断「这是查账」的，就别花一次模型调用。
+_QUESTION_WORDS = (
+    "多少", "几笔", "哪类", "最高", "排行", "预算", "超支",
+    "趋势", "占比", "对比", "结余", "余额", "明细", "统计", "分析",
+)
+
+
+def _looks_like_question(text: str) -> bool:
+    """问句词或问号 → 查账。
+
+    先判这一条，是为了让「这个月餐饮花了多少」在模型挂掉时也能答出来；
+    如果把它丢给模型，403 一来就只剩一句「没太听懂」。
+    """
+    if "?" in text or "？" in text:
+        return True
+    return any(word in text for word in _QUESTION_WORDS)
 
 
 def _categories() -> list[str]:
@@ -139,7 +164,7 @@ def _month_range(month: str) -> tuple[str, str]:
     return days[0], days[-1]
 
 
-# ---------------------------------------------------------------- 11 条接口
+# ---------------------------------------------------------------- 接口（v2 11 条 + v3 receipt + v4 chat）
 
 @app.post("/api/parse")
 def api_parse(payload: dict) -> dict:
@@ -299,19 +324,20 @@ def api_trend(month: str | None = None, type: str = "expense") -> dict:
     return {"month": month, "items": items}
 
 
-@app.post("/api/query")
-def api_query(payload: dict) -> dict:
-    """AI 查账。
+def _query_result(question: str, default_month: str | None = None) -> dict:
+    """查账的核心实现：parser 翻译条件 → db 统计 → 拼 answer。
 
-    parser 只负责「把问题翻译成条件」，这里按 metric 选统计函数，最后拼
-    answer。answer 只是展示，真正的数字全在 data 里，前端要核对也方便。
+    /api/query 和 /api/chat 的 query 分支共用这一份。不共用就会出现
+    「同一个问句，两个接口回答形状不一样」，那是两份真相。
+
+    default_month 只在 chat 传了 month、而 parser 没认出时间区间时生效：
+    前端停在 10 月问「花了多少」，应该按 10 月算，而不是按服务器当前月。
     """
-    question = payload.get("question") if isinstance(payload, dict) else None
-    if not isinstance(question, str) or not question.strip():
-        raise HTTPException(status_code=400, detail="question 不能为空")
-
-    parsed = parser.parse_question(question.strip())
+    parsed = parser.parse_question(question)
     day_from, day_to = parsed["from"], parsed["to"]
+    if default_month and not parsed.get("understood", {}).get("from"):
+        day_from, day_to = _month_range(default_month)
+
     category = parsed.get("category")
     type_ = parsed.get("type") or "expense"
     metric = parsed.get("metric") or "sum"
@@ -344,6 +370,101 @@ def api_query(payload: dict) -> dict:
                        "type": type_, "metric": metric},
         "data": data,
     }
+
+
+@app.post("/api/query")
+def api_query(payload: dict) -> dict:
+    """AI 查账。收 {question}，返回 {answer, understood, data}。
+
+    answer 只是展示，真正的数字全在 data 里，前端要核对也方便。
+    实现在 _query_result，与 /api/chat 的 query 分支共用。
+    """
+    question = payload.get("question") if isinstance(payload, dict) else None
+    if not isinstance(question, str) or not question.strip():
+        raise HTTPException(status_code=400, detail="question 不能为空")
+    return _query_result(question.strip())
+
+
+# ---------------------------------------------------------------- v4 意图路由
+
+CHAT_FALLBACK = (
+    "没太听懂。可以说「午饭 25」记一笔，或者问「这个月餐饮花了多少」，"
+    "也可以上传小票识别。"
+)
+
+
+def _ledger_context(month: str) -> dict:
+    """给模型的最小上下文：月份、类别名、有没有预算。
+
+    金额、流水明细、商户名一律不出去：它们和「该查账还是该记账」无关，
+    却可能被模型拿去算数，算错就是一张数字对不上的卡片。
+    """
+    return {
+        "month": month,
+        "categories": _categories(),
+        "has_budget": bool(db.list_budgets(month)),
+    }
+
+
+def _draft_response(text: str) -> dict:
+    """一句话 → 草稿列表。按标点切分，每段各跑一次 parse + AI 兜底。
+
+    切分放路由层而不是模型：拆分是纯规则，模型只负责说「这是记账」。
+    每项与 /api/parse 的 7 键完全同形，前端可直接复用现有渲染。
+    """
+    parts = [p.strip() for p in re.split(r"[，,、；;\n]+", text) if p.strip()]
+    drafts = [maybe_fill(part, parser.parse_text(part)) for part in parts]
+    return {
+        "kind": "draft",
+        "answer": f"生成 {len(drafts)} 笔草稿，请核对金额和分类。",
+        "drafts": drafts,
+    }
+
+
+@app.post("/api/chat")
+def api_chat(payload: dict) -> dict:
+    """v4 单轮意图路由：查账 / 记账草稿 / 闲聊。
+
+    判定顺序写死在契约第 13 条，不能重排：
+      a. 问句词或问号 → 查账（不调模型）；
+      b. 有金额      → 草稿（不调模型）；
+      c. 都不成立     → 问模型要一个 action；
+      d. 模型不可用   → 闲聊兜底，绝不默认查账。
+    """
+    question = payload.get("question") if isinstance(payload, dict) else None
+    if not isinstance(question, str) or not question.strip():
+        raise HTTPException(status_code=400, detail="question 不能为空")
+    question = question.strip()
+
+    month = payload.get("month") if isinstance(payload, dict) else None
+    if month is not None:
+        _require_month(month)
+
+    # a. 规则能判的查账，先判掉
+    if _looks_like_question(question):
+        return {"kind": "query", **_query_result(question, month)}
+
+    # b. 规则认得金额，就是记账，不需要模型
+    parsed = parser.parse_text(question)
+    if parsed.get("amount") is not None:
+        return _draft_response(question)
+
+    # c. 规则没覆盖，才交给模型；模型只准回一个 action
+    action = None
+    if _plan_chat is not None:
+        try:
+            suggestion = _plan_chat(question, _ledger_context(month or _this_month()))
+            action = suggestion.get("action") if isinstance(suggestion, dict) else None
+        except Exception:
+            action = None  # 超时 / 401 / 403 / 坏 JSON，一律当没判出来
+
+    if action == "query":
+        return {"kind": "query", **_query_result(question, month)}
+    if action == "record":
+        return _draft_response(question)
+
+    # d. 兜底是闲聊，不是查账
+    return {"kind": "chat", "answer": CHAT_FALLBACK}
 
 
 @app.get("/api/budget")
