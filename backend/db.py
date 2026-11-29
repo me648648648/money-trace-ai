@@ -3,9 +3,42 @@
 import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
+from datetime import datetime
 
 # 数据库文件路径
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "ledger.db"
+
+# ==========================================
+# 版本化迁移配置 (v4 补丁)
+# 格式: (版本号, 版本名称, [要执行的 SQL 语句列表])
+# ==========================================
+MIGRATIONS = [
+    (
+        1,
+        "baseline",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS transactions(
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                day      TEXT    NOT NULL,
+                amount   INTEGER NOT NULL,
+                type     TEXT    NOT NULL,
+                category TEXT    NOT NULL,
+                merchant TEXT    NOT NULL DEFAULT '',
+                note     TEXT    NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS budgets(
+                month    TEXT    NOT NULL,
+                category TEXT    NOT NULL,
+                amount   INTEGER NOT NULL,
+                PRIMARY KEY (month, category)
+            )
+            """
+        ]
+    )
+]
 
 
 @contextmanager
@@ -20,29 +53,54 @@ def _conn():
         conn.close()
 
 
-def init_db() -> None:
-    """建表，重复调用不报错。"""
+def _backup_db() -> None:
+    """内部辅助函数：迁移前自动备份数据库"""
+    if DB_PATH.exists() and DB_PATH.stat().st_size > 0:
+        backup_dir = DB_PATH.parent / "backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_path = backup_dir / f"ledger-{timestamp}.db"
+
+        # 使用 sqlite3 原生的 backup API 进行安全备份
+        with sqlite3.connect(DB_PATH) as src_conn:
+            with sqlite3.connect(backup_path) as dst_conn:
+                src_conn.backup(dst_conn)
+
+
+def migrate() -> None:
+    """
+    v4 核心：执行版本化迁移。
+    只做加法，永不删库，带病启动比启动失败更危险。
+    """
+    _backup_db()
+
     with _conn() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS transactions(
-                id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                day      TEXT    NOT NULL,
-                amount   INTEGER NOT NULL,
-                type     TEXT    NOT NULL,
-                category TEXT    NOT NULL,
-                merchant TEXT    NOT NULL DEFAULT '',
-                note     TEXT    NOT NULL DEFAULT ''
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS budgets(
-                month    TEXT    NOT NULL,
-                category TEXT    NOT NULL,
-                amount   INTEGER NOT NULL,
-                PRIMARY KEY(month,category)
-            )
-        """)
-        conn.commit()
+        # 获取当前数据库的版本号
+        current_version = conn.execute("PRAGMA user_version").fetchone()[0]
+
+        # 过滤出需要执行的迁移
+        pending = [m for m in MIGRATIONS if m[0] > current_version]
+        if not pending:
+            return
+
+        # 开启事务：任何一步失败都回滚并抛出异常
+        try:
+            conn.execute("BEGIN")
+            for version, name, statements in pending:
+                for stmt in statements:
+                    conn.execute(stmt)
+                # 执行成功后，更新数据库版本号
+                conn.execute(f"PRAGMA user_version = {version}")
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            raise RuntimeError(f"数据库迁移失败 (当前版本 {current_version}): {e}")
+
+
+def init_db() -> None:
+    """建表，重复调用不报错。改为调用 migrate()。"""
+    migrate()
 
 
 def add_row(day, amount, type, category, merchant, note) -> int:
@@ -50,10 +108,7 @@ def add_row(day, amount, type, category, merchant, note) -> int:
     if not isinstance(amount, int):
         raise ValueError("金额必须是整数分")
 
-    # 防止外部传入 None，这里做一次兜底转换成空串
-    merchant = merchant or ""
-    note = note or ""
-
+    # 组长要求：db 不替调用方兜底，直接存入传入的值
     with _conn() as conn:
         cur = conn.execute(
             """INSERT INTO transactions (day, amount, type, category, merchant, note)
