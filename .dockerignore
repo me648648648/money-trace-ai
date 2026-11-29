@@ -1,0 +1,11 @@
+.git/
+.gitignore
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+data/
+.env
+_old_*/
+_*.md
+docs/
