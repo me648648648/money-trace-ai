@@ -3,9 +3,41 @@
 import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
+from datetime import datetime
 
 # 数据库文件路径
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "ledger.db"
+
+# ==========================================
+# 版本化迁移配置 (v4 补丁)
+# ==========================================
+MIGRATIONS = [
+    (
+        1,
+        "baseline",
+        [
+            """
+            CREATE TABLE IF NOT EXISTS transactions (
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                day      TEXT    NOT NULL,
+                amount   INTEGER NOT NULL,
+                type     TEXT    NOT NULL,
+                category TEXT    NOT NULL,
+                merchant TEXT    NOT NULL DEFAULT '',
+                note     TEXT    NOT NULL DEFAULT ''
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS budgets (
+                month    TEXT    NOT NULL,
+                category TEXT    NOT NULL,
+                amount   INTEGER NOT NULL,
+                PRIMARY KEY (month, category)
+            )
+            """
+        ]
+    )
+]
 
 
 @contextmanager
@@ -20,29 +52,53 @@ def _conn():
         conn.close()
 
 
+def _backup_db() -> None:
+    """内部辅助函数：迁移前自动备份数据库 (带微秒防重名)"""
+    if DB_PATH.exists() and DB_PATH.stat().st_size > 0:
+        backup_dir = DB_PATH.parent / "backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup_path = backup_dir / f"ledger-{timestamp}.db"
+        
+        src_conn = sqlite3.connect(DB_PATH)
+        dst_conn = sqlite3.connect(backup_path)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            src_conn.close()
+            dst_conn.close()
+
+
+def migrate() -> None:
+    """
+    v4 核心：执行版本化迁移。
+    只做加法，永不删库，带病启动比启动失败更危险。
+    """
+    with _conn() as conn:
+        current_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        pending = [m for m in MIGRATIONS if m[0] > current_version]
+        
+        if not pending:
+            return
+
+        _backup_db()
+
+        try:
+            conn.execute("BEGIN")
+            for version, name, statements in pending:
+                for stmt in statements:
+                    conn.execute(stmt)
+                conn.execute(f"PRAGMA user_version = {version}")
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            raise RuntimeError(f"数据库迁移失败 (当前版本 {current_version}): {e}") from e
+
+
 def init_db() -> None:
     """建表，重复调用不报错。"""
-    with _conn() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS transactions(
-                id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                day      TEXT    NOT NULL,
-                amount   INTEGER NOT NULL,
-                type     TEXT    NOT NULL,
-                category TEXT    NOT NULL,
-                merchant TEXT    NOT NULL DEFAULT '',
-                note     TEXT    NOT NULL DEFAULT ''
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS budgets(
-                month    TEXT    NOT NULL,
-                category TEXT    NOT NULL,
-                amount   INTEGER NOT NULL,
-                PRIMARY KEY(month,category)
-            )
-        """)
-        conn.commit()
+    migrate()
 
 
 def add_row(day, amount, type, category, merchant, note) -> int:
@@ -50,7 +106,6 @@ def add_row(day, amount, type, category, merchant, note) -> int:
     if not isinstance(amount, int):
         raise ValueError("金额必须是整数分")
 
-    # 防止外部传入 None，这里做一次兜底转换成空串
     merchant = merchant or ""
     note = note or ""
 
@@ -168,7 +223,7 @@ def daily_totals(month, type="expense") -> list:
     """某月每日流水趋势，返回 [(day, amount), ...]，只含有记录的天。"""
     with _conn() as conn:
         rows = conn.execute("""
-            SELECT day, SUM (amount) AS total
+            SELECT day, SUM(amount) AS total
             FROM transactions
             WHERE day LIKE ? AND type = ?
             GROUP BY day
