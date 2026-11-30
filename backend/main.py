@@ -469,14 +469,45 @@ def _ledger_context(month: str) -> dict:
     }
 
 
+DRAFT_NO_AMOUNT = (
+    "没在句子里找到金额。可以这样说：「午饭 25」「打车 12」，或者直接上传小票。"
+)
+
+
+def _split_drafts(text: str) -> list[str]:
+    """按标点切分，再把不含金额的片段并到相邻一笔（契约 v5 第八节）。
+
+    「曾博燊去吃了黄金猪脚饭，花了10000块」应合成一笔：前半句没有金额，
+    单独成笔只会得到一张空金额草稿，前端必填校验会把整单卡住。
+    """
+    parts = [p.strip() for p in re.split(r"[，,、；;\n]+", text) if p.strip()]
+    merged: list[str] = []
+    buffer = ""
+    for part in parts:
+        segment = f"{buffer}，{part}" if buffer else part
+        if parser.parse_text(segment).get("amount") is None:
+            buffer = segment  # 认不出金额：先攒着，等下一个有金额的片段一起解析
+            continue
+        merged.append(segment)
+        buffer = ""
+    if buffer:
+        if not merged:
+            return []  # 整句都没有金额，交给调用方回落 chat
+        merged[-1] = f"{merged[-1]}，{buffer}"  # 末尾没有金额：并回最后一笔
+    return merged
+
+
 def _draft_response(text: str) -> dict:
-    """一句话 → 草稿列表。按标点切分，每段各跑一次 parse + AI 兜底。
+    """一句话 → 草稿列表。按标点切分，不含金额的片段并到相邻一笔。
 
     切分放路由层而不是模型：拆分是纯规则，模型只负责说「这是记账」。
     每项与 /api/parse 的 7 键完全同形，前端可直接复用现有渲染。
+    契约 v5 第八节：drafts 里每一笔的 amount 都非 null；整句没金额时回落 chat。
     """
-    parts = [p.strip() for p in re.split(r"[，,、；;\n]+", text) if p.strip()]
-    drafts = [maybe_fill(part, parser.parse_text(part)) for part in parts]
+    segments = _split_drafts(text)
+    if not segments:
+        return {"kind": "chat", "answer": DRAFT_NO_AMOUNT}
+    drafts = [maybe_fill(segment, parser.parse_text(segment)) for segment in segments]
     return {
         "kind": "draft",
         "answer": f"生成 {len(drafts)} 笔草稿，请核对金额和分类。",
