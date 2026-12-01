@@ -6,6 +6,7 @@ __pycache__/
 *.pyo
 data/
 .env
+.downloads/
 _old_*/
 _*.md
 docs/
