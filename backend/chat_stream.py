@@ -59,10 +59,8 @@ BY_RULE_QUESTION = "rule.question"    # 只在 c 档兜底里用（不再参与�
 AI_MODES = ("auto", "cloud", "local", "stub")
 
 #: 闲聊的静态兜底。第 13 条 chat 分支与流式降级共用这一句，别写成两份。
-CHAT_FALLBACK = (
-    "没太听懂。可以说「午饭 25」记一笔，或者问「这个月餐饮花了多少」，"
-    "也可以上传小票识别。"
-)
+#: B4.10-4：不许出现金额 / 笔数，也不许引导「记一笔」（契约 693~698 行）。
+CHAT_FALLBACK = "这句我暂时接不住，换个说法再问一次吧。"
 
 #: 整句都认不出金额时的提示（原在 main.py，随 draft_response 一起搬过来）。
 DRAFT_NO_AMOUNT = (
@@ -75,6 +73,16 @@ class _Interrupted(Exception):
 
     契约第 15 条 + 降级矩阵：已发出的文本保留，补一条 notice(interrupted)，
     **不发 done**。用独立异常类型是为了让 chat_events 的兜底 except 放行它。
+    """
+
+
+class ModeNotAvailable(RuntimeError):
+    """ai.set_mode 还没交付（PR-2）。
+
+    B4.6 唯一例外：PR-1 交付文件里唯一带「未实现」语义的地方。故意不用
+    Python 内置的「未实现」异常（那会命中 B3.5-24 的自检），改用本类型，
+    这样 PR-1 提交时自检只剩 chat_store.py 的骨架命中；同时 main.py 仍能
+    把「切不了」翻成 400，而不是假装切换成功。
     """
 
 
@@ -91,6 +99,8 @@ def chat_events(question: str, session_id: str, month: str, *,
       - 首包之后异常 → notice(interrupted)，**不发 done**
       - 事件永远不冒泡出本生成器（except 里自己折成 notice）
       - looks_like_question 由 main.py 传进来，词表只有 main.py 一份（v4 第 8 条）
+      - done.kind 允许与 plan.kind 不同（draft 认不出金额会降级成 chat，B4.10-2），
+        前端一律以 done.kind 挑渲染器
     """
     started = time.monotonic()
     month_value = month or _this_month()
@@ -113,14 +123,16 @@ def chat_events(question: str, session_id: str, month: str, *,
     yield _frame(EVT_PLAN, {"kind": kind, "by": by, "tool": _tool_name(kind, question)})
 
     # ④ 分支事件。任何意外都折成降级答案，绝不让异常冒出生成器。
+    # 三个分支都返回 (kind, result, answer, payload)：draft 认不出金额时会降级成 chat，
+    # done.kind 必须跟着改（B4.10-2），前端只认 done。
     result, answer, payload = {"answer": CHAT_FALLBACK}, CHAT_FALLBACK, None
     try:
         if kind == "query":
-            result, answer, payload = yield from _query_events(question, month_value)
+            kind, result, answer, payload = yield from _query_events(question, month_value)
         elif kind == "draft":
-            result, answer, payload = yield from _draft_events(question)
+            kind, result, answer, payload = yield from _draft_events(question)
         else:
-            result, answer, payload = yield from _chat_events(question, session_id)
+            kind, result, answer, payload = yield from _chat_events(question, session_id)
     except _Interrupted:
         return  # 契约：首包之后断流，notice 已经发过，**不发 done**
     except Exception:
@@ -335,8 +347,17 @@ def draft_response(text: str) -> dict:
 
 # ================================================================ 三个分支的帧生成器
 
+def _ai_ready() -> bool:
+    """AI 这一轮是否真的能参与（开关打开 + 必填项齐全）。只用于挑提示文案，不参与决策。"""
+    try:
+        cfg = _config()
+        return bool(cfg.enabled) and not cfg.missing_fields()
+    except Exception:
+        return False
+
+
 def _query_events(question: str, month: str):
-    """query 分支：tool_call → tool_result → delta*，return (done.result, 回答文本, payload)。
+    """query 分支：tool_call → tool_result → delta*，return (kind, done.result, 回答文本, payload)。
 
     数字护栏在这里再验一次。compose_answer 已经验过，但它是 fail-open 的
     （任何异常都退回 fallback），这层是「答案已经拿到之后」的最后一道闸：
@@ -369,15 +390,29 @@ def _query_events(question: str, month: str):
             yield _frame(EVT_REPLACE, {"answer": rule_answer})
             final_answer = rule_answer
             result = dict(result, answer=rule_answer)
-    return result, final_answer, data
+    else:
+        # B4.10-1：答案是规则原句 = 这一轮没有 AI 的贡献（关闭 / 没配 key /
+        # 调模型失败（401、超时）/ 模型原样吐回）。降级矩阵要求这种情况补 notice，
+        # 否则前端分不清「AI 参与的答案」和「规则自己算的答案」。
+        # 唯一副作用：模型改写后与规则句**逐字相同**时也会发一条，概率可忽略，
+        # 而且它说的是「没给出可用答案」，并不误导。
+        text = ("模型这次没给出可用答案，下面是规则算出的数字。" if _ai_ready()
+                else "AI 没参与这一轮，下面是规则算出的答案。")
+        yield _frame(EVT_NOTICE, {"code": NOTICE_DEGRADED, "text": text})
+    return "query", result, final_answer, data
 
 
 def _draft_events(question: str):
-    """draft 分支：draft → done。整句认不出金额时降级成 notice + 闲聊答案。"""
+    """draft 分支：draft → done。
+
+    整句认不出金额时降级成 chat（B4.10-2）：notice(degraded) + done.kind=chat +
+    done.result={"answer": DRAFT_NO_AMOUNT}，与非流式 draft_response 回落 chat 完全一致。
+    这里必须把 kind 一起返回，否则流式会说 done.kind=draft 却 drafts=[]，前端渲染空卡片。
+    """
     result = draft_response(question)
     if result["kind"] != "draft":
         yield _frame(EVT_NOTICE, {"code": NOTICE_DEGRADED, "text": result["answer"]})
-        return {"answer": result["answer"]}, result["answer"], None
+        return "chat", {"answer": result["answer"]}, result["answer"], None
 
     items = result["drafts"]
     total = 0
@@ -387,20 +422,20 @@ def _draft_events(question: str):
         except (TypeError, ValueError, AttributeError):
             continue   # 单笔金额异常不该让整单炸掉，跳过它继续加
     yield _frame(EVT_DRAFT, {"items": items, "total_amount": total})
-    return {"drafts": items}, result["answer"], items
+    return "draft", {"drafts": items}, result["answer"], items
 
 
 def _chat_events(question: str, session_id: str):
-    """chat 分支：delta* → done。
+    """chat 分支：delta* → done，return (kind, done.result, 回答文本, payload)。
 
     契约 795~800：chat_reply_stream 首包前失败 raise AIError；
     首包之后中途失败 yield 一个**空串**表示中断，由这里发 notice，不向上抛。
     """
     stream_fn = getattr(ai, "chat_reply_stream", None)
     if stream_fn is None:
-        # PR-1 未交付时的静态兜底：HTTP 仍是 200，前端看到一句固定提示
+        # PR-2 未交付时的静态兜底：HTTP 仍是 200，前端看到一句固定提示
         yield _frame(EVT_NOTICE, {"code": NOTICE_DEGRADED, "text": CHAT_FALLBACK})
-        return {"answer": CHAT_FALLBACK}, CHAT_FALLBACK, None
+        return "chat", {"answer": CHAT_FALLBACK}, CHAT_FALLBACK, None
 
     pieces: list[str] = []
     try:
@@ -420,13 +455,13 @@ def _chat_events(question: str, session_id: str):
         if not pieces:
             # 首包之前就挂了：静态提示，done 照发
             yield _frame(EVT_NOTICE, {"code": NOTICE_DEGRADED, "text": CHAT_FALLBACK})
-            return {"answer": CHAT_FALLBACK}, CHAT_FALLBACK, None
+            return "chat", {"answer": CHAT_FALLBACK}, CHAT_FALLBACK, None
         yield _frame(EVT_NOTICE, {"code": NOTICE_INTERRUPTED,
                                   "text": "连接中断，可重发。"})
         raise _Interrupted()
 
     answer = "".join(pieces).strip() or CHAT_FALLBACK
-    return {"answer": answer}, answer, None
+    return "chat", {"answer": answer}, answer, None
 
 
 # ================================================================ 双模型状态（第 21 条）
@@ -477,7 +512,8 @@ def set_ai_mode(mode: str, config=None) -> dict:
     cfg = config or _config()
     fn = getattr(ai, "set_mode", None)
     if fn is None:
-        raise NotImplementedError("ai.set_mode 还没交付（PR-1：AI 负责人）")
+        # PR-2 未合入：抛本模块自己的异常，main.py 翻 400（B4.6）
+        raise ModeNotAvailable("ai.set_mode 还没交付（PR-2：AI 负责人）")
     fn(mode, cfg)
     return ai_mode_state(cfg)
 

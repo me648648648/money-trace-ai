@@ -40,12 +40,9 @@ FRONTEND = APP_DIR / "frontend" / "finora-ai"
 app = FastAPI(title="账页 mini API")
 
 # 建表。必须放在模块顶层，服务一启动就执行。
-# 用 try 包住是因为 C 的 db.py 万一还没交实现，init_db 会抛 NotImplementedError，
-# 不 try 的话 uvicorn 一启动就崩，全组连服务都起不来。
-try:
-    db.init_db()
-except NotImplementedError:
-    pass
+# 不 try 包：ledger.db 是账本，迁移失败必须让启动失败（v5 七节 fail-fast）；
+# 吞掉异常只会让之后每次读写都变成 500，问题反而更难查。
+db.init_db()
 
 
 # v5 九 B3.7-1：chat_store 建表没有别的调用点，必须挂在 startup 上。
@@ -53,10 +50,17 @@ except NotImplementedError:
 # 漏了这段，第一次 POST /api/chat/stream 会报 no such table: sessions。
 @app.on_event("startup")
 def _startup() -> None:
+    """启动钩子：建会话库。**不许把异常抛出去**（B4.9）。
+
+    比照 v5 七节：只有 ledger.db 迁移失败才 fail-fast；sessions.db 打不开只是
+    「历史存不了」，服务必须照常起来，流式接口仍 200 + notice(degraded)。
+    PR-3 未合入时 init_sessions 会抛「未实现」异常，sqlite 也可能抛
+    OperationalError / PermissionError，这里一律吞掉只记日志。
+    """
     try:
         chat_store.init_sessions()
-    except NotImplementedError:
-        pass
+    except Exception as exc:   # noqa: BLE001 —— 故意兜住，见上面的注释
+        print(f"[startup] sessions.db 初始化跳过（历史将不可用）：{exc!r}")
 
 
 # ---------------------------------------------------------------- 全局错误形状
@@ -65,7 +69,8 @@ def _startup() -> None:
 async def _on_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
     """把 FastAPI 默认的 422 翻译成契约要求的 400。
 
-    契约第 27～28 行写死：错误一律 {"detail": "人话说明"}，状态码 400/404/500。
+    契约第 35～36 行（v2 第 89～90 行重申）写死：错误一律 {"detail": "人话说明"}，
+    状态码 400/404/500。
     不装这个处理器的话，?limit=abc 这种参数会返回 422，前端按契约只认 400，
     就会把错误当成功处理。
     """
@@ -194,9 +199,10 @@ MAX_RECEIPT_BYTES = 5 * 1024 * 1024  # 小票图片上限 5MB
 
 @app.post("/api/receipt")
 def api_receipt(file: UploadFile = File(...)) -> dict:
-    """小票识别（骨架）。收图片，交给 ai.ocr_receipt。
+    """小票识别。收图片，交给 ai.ocr_receipt。
 
-    一期只返回一笔，形状与 /api/parse 相同。AI 负责人实现前返回 501。
+    一期只返回一笔，形状与 /api/parse 相同；失败统一 500（契约第 12 条：
+    AI 未开启也是 500，不是 501）。
     """
     if not (file.content_type or "").startswith("image/"):
         raise HTTPException(status_code=400, detail="只接受图片文件")
@@ -207,8 +213,6 @@ def api_receipt(file: UploadFile = File(...)) -> dict:
         raise HTTPException(status_code=400, detail="图片不能超过 5MB")
     try:
         return ocr_receipt(data, mime=file.content_type or "")
-    except NotImplementedError:
-        raise HTTPException(status_code=501, detail="小票识别尚未实现")
     except AIError as exc:
         raise HTTPException(status_code=500, detail=f"小票识别失败：{exc}")
 
@@ -454,6 +458,24 @@ def _chat_answer(question: str) -> str:
     return answer if isinstance(answer, str) and answer.strip() else CHAT_FALLBACK
 
 
+def _with_provider(resp: dict) -> dict:
+    """B2.8 / B4.10-3：AI 真的参与这一轮时，给 /api/chat 带上 provider。
+
+    stub（AI 关闭或没配 key）不算参与，不带这个字段；draft 是纯规则产物，也不带。
+    状态取自 chat_stream.ai_mode_state，跟 GET /api/ai/mode 同一份口径，不另算一套。
+    """
+    try:
+        state = chat_stream.ai_mode_state()
+    except Exception:
+        return resp
+    if not isinstance(state, dict) or not state.get("ai_enabled"):
+        return resp
+    provider = state.get("effective")
+    if provider in ("cloud", "local"):
+        resp["provider"] = provider
+    return resp
+
+
 @app.post("/api/chat")
 def api_chat(payload: dict) -> dict:
     """单轮意图路由：查账 / 记账草稿 / 闲聊。
@@ -477,14 +499,16 @@ def api_chat(payload: dict) -> dict:
 
     kind, _by = _chat_kind(question, month)
     if kind == "query":
-        return {"kind": "query", **_query_result(question, month)}
+        # query / chat 两条分支可能由模型参与，按 B2.8 带上 provider；draft 是纯规则，不带
+        return _with_provider({"kind": "query", **_query_result(question, month)})
     if kind == "draft":
         draft = chat_stream.draft_response(question)
         if draft.get("kind") == "draft":
             return {"kind": "draft", "answer": draft["answer"], "drafts": draft["drafts"]}
-        # 整句认不出金额：回落闲聊，别给前端一张空草稿
-        return {"kind": "chat", "answer": draft.get("answer") or CHAT_FALLBACK}
-    return {"kind": "chat", "answer": _chat_answer(question)}
+        # 整句认不出金额：回落闲聊，别给前端一张空草稿（与流式 done.kind=chat 一致）
+        return _with_provider({"kind": "chat",
+                               "answer": draft.get("answer") or CHAT_FALLBACK})
+    return _with_provider({"kind": "chat", "answer": _chat_answer(question)})
 
 
 @app.get("/api/budget")
@@ -566,7 +590,8 @@ def _session_or_new(session_id: object) -> str:
     """校验 session_id 并拿到可用的会话 id。
 
     格式非法一律 400（验收第 8 条：「../../etc/passwd」和 33 个字符都不许落库）。
-    chat_store 还没交付时给一个临时 id，保证事件流仍然发得出去、HTTP 不是 500。
+    会话库不可用时给一个临时 id，保证事件流仍然发得出去、HTTP 不是 500（B4.9）：
+    chat_store 未交付时会抛「未实现」异常，C 的实现也可能抛 sqlite 错误。
     """
     if session_id is not None:
         if not isinstance(session_id, str) or not re.fullmatch(chat_store.SESSION_ID_RE, session_id):
@@ -574,11 +599,15 @@ def _session_or_new(session_id: object) -> str:
                                 detail="session_id 只允许 [A-Za-z0-9_-]{1,32}")
         try:
             return chat_store.ensure_session(session_id)
-        except NotImplementedError:
-            return session_id      # C 未交付：先按原 id 走，历史写不进去而已
+        except ValueError:
+            # chat_store 自己对格式兜底时抛的错，同样翻成 400，别变成 500
+            raise HTTPException(status_code=400,
+                                detail="session_id 只允许 [A-Za-z0-9_-]{1,32}")
+        except Exception:
+            return session_id      # 会话库不可用：先按原 id 走，历史写不进去而已
     try:
         return chat_store.new_session()
-    except NotImplementedError:
+    except Exception:
         return uuid.uuid4().hex[:12]
 
 
@@ -679,8 +708,8 @@ def api_ai_mode_put(payload: dict) -> dict:
         raise HTTPException(status_code=400, detail="mode 只能是 auto / cloud / local")
     try:
         return chat_stream.set_ai_mode(mode)
-    except NotImplementedError as exc:
-        # ai.set_mode 还没交付：明确告诉调用方，而不是假装切换成功
+    except chat_stream.ModeNotAvailable as exc:
+        # ai.set_mode 还没交付（PR-2）：明确告诉调用方，而不是假装切换成功
         raise HTTPException(status_code=400, detail=str(exc))
 
 

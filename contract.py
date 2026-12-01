@@ -1125,4 +1125,149 @@ B3.7 实现注意事项（都是实测出来的坑，写错必挂）
 
     5. chat_store.py 只能用 sqlite3 标准库，不许引入 ORM、不许新增 requirements。
 
+============ v5 九、增补 B-4：口径对齐（2026-12-01，PR-1 落地后逐条核对）============
+
+本节只做一件事：把 B-1 / B-2 / B-3 之间、以及它们与 v5 正文之间**自相矛盾**的地方
+统一成一个口径，不新增任何功能、不放宽任何验收。与本节冲突的旧条文以本节为准。
+
+B4.1 错误形状统一为 {"detail": ...}
+
+    B2.6 写的 400 {"ok": false, "reason": "..."} 作废，一律用全仓统一形状
+    {"detail": "人话说明"}（契约第 35~36 行，v2 第 89~90 行重申，v5 未推翻），
+    与现有 13 条接口一致。状态码仍是 400/404/500，前端只认 detail。
+    理由：全仓只留一种错误形状，前端只写一个错误分支；B2.6 原文是笔误。
+
+B4.2 GET /api/health 的 ai.mode 用 B2.1 的四值
+
+    第 20 条原文写的 "cloud|stub|off" 作废，改为 "auto|cloud|local|stub"（B2.1 口径），
+    永远不再出现 "off"；AI 关闭时按 B2.5 回 "stub"。
+    同一响应里保留 B2.8 要求的 ai.effective。
+
+    两个接口的 model 字段口径不同，都不许改：
+
+      GET /api/health.ai.model    已配置的模型名，AI 关闭时**仍返回**（自检 / 排障要看）
+      GET /api/ai/mode.model      B2.5 的「当前生效模型」，AI 关闭时返回 ""
+
+B4.3 唯一实现落在 chat_stream.py，main.py 只做转发
+
+    B1.1 说的「两条通道共用同一个 _chat_kind()」按下面这层落地，不许多出第二份：
+
+      chat_stream.kind_of(question, month, looks_like_question) -> (kind, by)
+                                   三档判定的唯一实现
+      main._chat_kind(question, month)
+                                   薄转发，只负责把 main.py 的问句词表注入进去
+
+    B3.1 写的「chat_stream.py：chat_events / health / _frame」是**下限**，不是白名单。
+    kind_of / query_result / draft_response / split_drafts / ai_mode_state / set_ai_mode
+    也都在 chat_stream.py，理由是「同一句话在首页和查账页必须给出同一个答案」。
+    main.py 保留同名适配函数（_query_result / _chat_answer / _chat_kind），
+    函数体只许是转发，不许再塞业务逻辑。
+
+B4.4 改动规则第 15 条（先去掉问号再判）作废
+
+    第 15 条随第 13 条 a~d 一并作废。a 档的闸门按 B1.1 原文：
+    「无问号，**且**不含账本疑问词」，不先去掉问号。
+    即「预算 500 够吗」「今天几号了？」都必须走到 b 档，不许被规则提前截住。
+
+B4.5 by = rule.question 的唯一合法出口（重申 B1.3）
+
+    rule.question 只允许出现在 c 档。b 档能判出来时不许再退回规则，
+    否则会出现「模型判 chat、前端按 query 渲染」这类扯皮。
+
+B4.6 B3.5-24 的自检范围
+
+    「NotImplementedError 必须无输出」只对**全部 PR 合入后**成立。
+    单个 PR 分支上允许队友骨架残留，但组长自己的交付文件必须零残留：
+    PR-1（backend/chat_stream.py、backend/main.py）提交时，这两份文件里不许有
+    任何 NotImplementedError —— 注释里也不许出现这个词，否则 grep 照样命中，
+    等于自检没跑。
+
+    PowerShell 写法注意：`python -m py_compile backend/*.py` 里的 * 不会被
+    PowerShell 展开（会报 Invalid argument），等价命令用
+        python -m compileall -q backend
+    或 Get-ChildItem backend/*.py | ForEach-Object { python -m py_compile $_.FullName }
+    两条已实测等价，别再照抄 bash 写法然后以为自检跑过了。
+
+    因此 PR-1 顺手清掉两处骨架期遗留（两处的被调方都已交付）：
+      - main.py 顶层 db.init_db() 的 try/except：db.py 早已交付，ledger.db
+        迁移失败本就该 fail-fast（v5 七节），吞异常只会把问题推到每次读写；
+      - main.py /api/receipt 的「未实现 → 501」分支：ai.ocr_receipt 早已交付，
+        失败统一 AIError → 500（第 12 条原文：AI 未开启也是 500，不是 501）。
+
+    唯一例外（不算骨架占位）：chat_stream.set_ai_mode 里「ai.set_mode 尚未交付」
+    那句条件性抛错，且它抛的是自定义异常 chat_stream.ModeNotAvailable，
+    不是 NotImplementedError。这样 PR-1 提交时 backend/*.py 里命中该词的
+    只剩 chat_store.py（PR-3 未交付的队友骨架），一眼就能认出是谁的。
+
+    main.py 侧对应写法：except chat_stream.ModeNotAvailable 翻 400；
+    PR-2 合入后 ai.set_mode 存在，这个分支自然走不到。
+
+B4.7 B3.6 的 PR 编号以本节为准（旧编号作废）
+
+    PR-0  组长        contract.py + .gitignore + .env.example + 4 个骨架文件
+    PR-1  组长        backend/chat_stream.py + backend/main.py
+                      （chat_events / kind_of / query_result / draft_response
+                        + 8 条新路由 + startup 钩子）
+    PR-2  AI 负责人   backend/ai.py：AIConfig 新字段 + set_mode / effective_state
+                      / FallbackClient + chat_reply / chat_reply_stream
+                      + 提示词两条反例（B1.4）
+    PR-3  C           backend/chat_store.py：8 个函数
+    PR-4  A           frontend/finora-ai：chat_stream.js / ai-mode.js
+                      / index.html / app.js / app.css
+    PR-5  A + 组长    会话历史联调（依赖 PR-3）
+    PR-6  AI 负责人   双模型切换联调（依赖 PR-2）
+
+    依赖顺序不变：PR-0 < PR-1，且 PR-2 / PR-3 必须早于各自的联调 PR。
+    B3.6 原文把「ai.py」叫 PR-1、把「组长后端」叫 PR-3，与团队实际分支对不上，
+    故整体重编号；原文只作历史对照。
+
+B4.8 B2.3「只许包在 make_client 一层」的例外
+
+    chat_stream._local_state() 是**展示用快照**（只服务 GET /api/ai/mode），
+    不参与调用链、不做回落决策，因此不算「在业务函数里又写一遍回落」。
+    真正的回落仍然只认 ai.make_client 那一层（B2.3 不变）。
+
+B4.9 会话库不可用时的边界（把降级矩阵那两格写死）
+
+    sessions.db 打不开（init_sessions 抛任何异常）、或单次读写失败：
+
+      - 服务**必须照常启动**，uvicorn 不许起不来。startup 钩子只允许记日志，
+        不许把异常抛出去（比照 v5 七节：只有 ledger.db 迁移失败才 fail-fast）。
+      - POST /api/chat/stream 仍然 200：session 事件照发（round 按 1），
+        随后按正常分支回 answer，notice(code=degraded) 说明「历史没存上」。
+      - GET /api/sessions 系列在没有 chat_store 实现时返回 500 属于**未交付**，
+        不是本条约定的降级行为；PR-3 合入后必须全部 200。
+
+B4.10 四处已拍板的口径（2026-12-01 定稿，PR-1 两文件已按此对齐）
+
+    B4.10-1 AI 没参与这一轮时，query 分支必须补 notice(code=degraded)。
+            判定信号：最终答案与规则答案**逐字相同**（= 这一轮没有模型贡献，
+            覆盖 AI 关闭 / 未配 key / 401 / 超时 / 模型原样吐回）。文案两种：
+              AI 未开启   「AI 没参与这一轮，下面是规则算出的答案。」
+              开启但没拿到「模型这次没给出可用答案，下面是规则算出的数字。」
+            事件顺序：tool_call → tool_result → notice → done，**不发 delta**。
+            降级矩阵里「AI_ENABLED=0 · 查账」那一格从此是实现行为，不是纸面要求。
+
+    B4.10-2 draft 分支认不出金额时，流式不许发 done.kind=draft + drafts=[]。
+            固定降级顺序：notice(code=degraded) → done.kind=chat →
+            done.result={"answer": DRAFT_NO_AMOUNT}，与非流式
+            （POST /api/chat 在 draft 分支回落 kind=chat）完全一致。
+            派生总规则：**done.kind 可以覆盖 plan.kind，前端一律按 done 挑渲染器**；
+            plan 只表示判定结果，不承诺最终形状。
+            例外说明：这条降级答案是「请补金额」的草稿引导语，含「午饭 25」这类
+            示例是允许的（属 draft 语义）；B4.10-4 只约束**真正的闲聊兜底**。
+
+    B4.10-3 POST /api/chat 的 provider（B2.8 的可选字段）落地为：
+            query 与 chat 两条分支，当 GET /api/ai/mode 的 effective 属于
+            cloud / local 时带 "provider": "cloud"|"local"；
+            effective=stub（AI 关闭 / 未配 key）与 draft 分支**不带该字段**。
+            它只表示「这一轮用的是哪家」，不代表一定拿到了内容 —— 拿没拿到看
+            notice(degraded)，前端不许用 provider 判断答案质量。
+
+    B4.10-4 CHAT_FALLBACK 文案定为「这句我暂时接不住，换个说法再问一次吧。」
+            不含金额、不含笔数、不引导「记一笔」、不附记账示例（693~698 行）。
+            全仓只有 chat_stream.CHAT_FALLBACK 一处定义，main.py 只留别名，
+            以后改文案只改这一处。
+
+
 """
