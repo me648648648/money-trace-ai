@@ -1282,5 +1282,63 @@ B4.10 四处已拍板的口径（2026-12-01 定稿，PR-1 两文件已按此对�
             全仓只有 chat_stream.CHAT_FALLBACK 一处定义，main.py 只留别名，
             以后改文案只改这一处。
 
+    B4.11 两处口径补齐（2026-12-01 定稿，答 PR-2 / PR-6 提问）
+
+    B4.11-1 视觉回落本地用哪个模型名：**新增 AI_VISION_LOCAL_MODEL（默认空）**，
+            不复用 AI_VISION_MODEL，也不复用 AI_LOCAL_MODEL。
+            回落三元组固定为：
+              base_url = AI_LOCAL_BASE_URL
+              api_key  = AI_LOCAL_API_KEY
+              model    = AI_VISION_LOCAL_MODEL
+            三项中任一为空 → 视为「没配本地视觉模型」→ **不回落**，直接按
+            1070 行「视觉且 AI_VISION_FALLBACK=0」那一格处理（ok:false，前端手填），
+            AI_DEBUG=1 时打一行 warn 说明原因；不许静默变成 200+空草稿。
+            两条禁止（都是「看起来能跑、实际悄悄更烂」的坑）：
+              1) 不许拿 AI_VISION_MODEL 去连本地 —— 那是云端模型名（gpt-4o 之类），
+                 本地必 404，回落等于必失败；
+              2) 不许拿 AI_LOCAL_MODEL 兜底 —— 那是文本模型（qwen2.5:7b），看不见图，
+                 只会吐幻觉或「无法识别」，比明确不回落更难排查。
+            本地视觉和本地文本共用同一个 Ollama 端点，所以**不新增**
+            AI_VISION_LOCAL_BASE_URL / AI_VISION_LOCAL_API_KEY —— 变量能少一个就少一个，
+            少一个就少一个配错的机会。
+            落地口径（PR-2 负责实现，契约钉名字）：
+              AIConfig 补字段：local_base_url / local_model / local_api_key /
+                vision_local_model / vision_fallback(bool)；
+              ai.vision_settings() 仍返回**云端**那套（现状不改，148~155 行）；
+              新增 ai.vision_fallback_settings(config) -> dict|None，
+                配不全就返回 None（调用方据此走 ok:false，
+                不要靠抛异常让上层猜原因）；
+              ocr_receipt 的回落顺序：云端失败（AIError）
+                → vision_fallback 为真且 vision_fallback_settings 非 None
+                → 用本地再试**一次**（不重试、不再回云端）→ 仍失败 ok:false。
+            注意 AIConfig 目前没有 local_* 字段，而 chat_stream._local_state 已经在
+            getattr(config, "local_model", "") 读它 —— 补齐后 effective=local 时
+            /api/ai/mode 才不会再显示 model:""。
+
+    B4.11-2 流式闲聊的金额护栏：**不在 ai.py 里做，也不中断流**。
+            分工写死，两边都别越界：
+              ai.chat_reply / chat_reply_stream：只负责生成文本。不做护栏、
+                不改写、不拒绝、不自己 yield 兜底话术；693~696 行的「不许推销
+                记账、不许附示例」靠提示词，命中与否都由编排层判。
+              chat_stream._chat_events：拼接完成、发 done 之前统一判一次。
+                命中 → notice(code=guard) + replace(CHAT_FALLBACK)，done 照发；
+                done.result.answer 与 replace 的 answer 都等于 CHAT_FALLBACK；
+                事件顺序固定为 delta* → notice(guard) → replace → done。
+            为什么不用「命中就中断（yield 空串）」：
+              那是 892 行「首包之后连接断了」的语义（notice(interrupted)、不发 done），
+              前端会保留半句话并提示「可重发」；而这里是**答案本身不合格**，
+              连接好得很，重发也还是不合格 —— 挪用 interrupted 会把前端的
+              重试逻辑骗出来，形成死循环。已 yield 的 delta 收不回，但 replace
+              本来就是为这种情况造的（675 行）。
+            为什么不逐 delta 判：delta 是碎片，「3」「0 元」可能分两帧到达，
+              单帧不足以判定，逐帧判必然误杀正常句子。
+            为什么 chat_reply（非流式）也不做：第 667 条要求两条通道 kind 一致、
+              口径一致；护栏只允许存在一份，放在编排层，否则两处各判一次必然漂移。
+            判据正则只允许一份（802 行 ai._MONEY_CLAIM_RE）。PR-2 未交付期间
+            chat_stream 用同语义的本地兜底 `_MONEY_CLAIM_RE`；交付后
+            getattr(ai, "_MONEY_CLAIM_RE") 自动接管，兜底那份留着当保险。
+            纯数字放行（804 行）：chat 答案允许出现「2026 年」「3 个方法」，
+            只有「数字+元/块/角/分」「数字+笔/条」才算违约。
+
 
 """
