@@ -22,5 +22,9 @@ VOLUME ["/app/data"]
 
 EXPOSE 8000
 
-# 监听 0.0.0.0，容器外才能访问；本机跑时 main.py 的静态页面挂载逻辑不变
-CMD ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 必须单 worker：AI 模式切换是进程内全局态（B2.7），多 worker 会出现状态不一致
+CMD ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+
+# 不依赖 curl，slim 镜像用 Python 标准库打 /api/health
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD python -c "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status == 200 else 1)"
