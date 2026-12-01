@@ -62,6 +62,10 @@ AI_MODES = ("auto", "cloud", "local", "stub")
 #: B4.10-4：不许出现金额 / 笔数，也不许引导「记一笔」（契约 693~698 行）。
 CHAT_FALLBACK = "这句我暂时接不住，换个说法再问一次吧。"
 
+#: 闲聊金额护栏的判据（契约 802~804 的语义，PR-2 交付 ai._MONEY_CLAIM_RE 前的兜底）。
+#: 命中「数字 + 元/块/角/分」或「数字 + 笔/条」即判违约；纯数字放行（「2026 年」不算）。
+_MONEY_CLAIM_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:元|块|角|分|笔|条)")
+
 #: 整句都认不出金额时的提示（原在 main.py，随 draft_response 一起搬过来）。
 DRAFT_NO_AMOUNT = (
     "没在句子里找到金额。可以这样说：「午饭 25」「打车 12」，或者直接上传小票。"
@@ -461,6 +465,15 @@ def _chat_events(question: str, session_id: str):
         raise _Interrupted()
 
     answer = "".join(pieces).strip() or CHAT_FALLBACK
+    # 契约 697~698 + B4.11-2：闲聊没有 tool_result 可核对，出现金额 / 笔数即判违约。
+    # 已 yield 出去的 delta 收不回，所以走 replace（675 行的机制），**不用 interrupted**
+    # —— 那是「首包之后连接断了」的语义，会把前端的「可重发」逻辑骗出来并且死循环。
+    # 护栏只在这里判一次：逐 delta 判会被「3」「0 元」这种分帧误杀。
+    if _claims_money(answer):
+        yield _frame(EVT_NOTICE, {"code": NOTICE_GUARD,
+                                  "text": "闲聊里不该出现金额或笔数，已换成固定提示。"})
+        yield _frame(EVT_REPLACE, {"answer": CHAT_FALLBACK})
+        answer = CHAT_FALLBACK
     return "chat", {"answer": answer}, answer, None
 
 
@@ -653,6 +666,19 @@ def _ledger_context(month: str | None) -> dict:
     return {"month": month_value,
             "categories": list(parser.ALL_CATEGORIES),
             "has_budget": has_budget}
+
+
+def _claims_money(text: str) -> bool:
+    """闲聊答案是否声明了金额 / 笔数（契约 697~698，禁止项语义见 802~804）。
+
+    判据只允许一份：优先用 ai._MONEY_CLAIM_RE（PR-2 交付后自动接管），
+    没交付时用本模块同语义的兜底正则。异常一律当「没命中」，不误杀正常答案。
+    """
+    pattern = getattr(ai, "_MONEY_CLAIM_RE", None) or _MONEY_CLAIM_RE
+    try:
+        return bool(pattern.search(text or ""))
+    except Exception:
+        return False
 
 
 def _numbers_ok(answer: str, fallback: str, data) -> bool:
