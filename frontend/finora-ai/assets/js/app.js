@@ -57,10 +57,11 @@ function validBudget(item){
  return !!item&&validLedgerDate(item.month+'-01')&&Number.isSafeInteger(item.amount)&&item.amount>=0&&item.amount<=999999999
   &&(item.category==='all'||Object.hasOwn(categories,item.category));
 }
-const state={page:'home',month:thisMonth(),ledger:{transactions:[],budgets:[]},budgetStats:{},meta:null,ready:false,loadError:'',filters:{category:'all',type:'all',query:''},messages:[],thinking:false,justSaved:null,homeChat:{text:'',mode:'input'}};
+const state={page:'home',month:thisMonth(),ledger:{transactions:[],budgets:[]},budgetStats:{},meta:null,ready:false,loadError:'',filters:{category:'all',type:'all',query:''},messages:[],thinking:false,justSaved:null,chatSessionId:null,homeChat:{text:'',mode:'input'}};
 const monthVersions=new Map();
 const loadedMonths=new Set();
 let monthRequest=0;
+let activeAssistantStream=null;
 const MAX_RECEIPT_BYTES=5*1024*1024;
 const receiptTypes=new Set(['image/png','image/jpeg','image/webp']);
 const isFormDataBody=body=>typeof FormData!=='undefined'&&body instanceof FormData;
@@ -231,6 +232,7 @@ function render(focus=false){
  view.innerHTML=pageHeader()+({home:homePage,transactions:transactionsPage,analysis:analysisPage,assistant:assistantPage,budget:budgetPage}[state.page])();
  syncRollingAmounts(view);
  syncThinkingIcons(view);
+ mountAiModeControls();
  if(focus)view.focus({preventScroll:true});
 }
 async function setMonth(month){
@@ -247,6 +249,13 @@ async function setMonth(month){
 }
 function navigate(page){
  if(!Object.hasOwn(navItems,page))return;
+ if(state.page==='assistant'&&page!=='assistant'&&activeAssistantStream){
+  const entry=activeAssistantStream.entry;
+  activeAssistantStream.controller.abort();
+  activeAssistantStream=null;
+  finishInterruptedStream(entry,'已离开查账页，本轮连接已中断。');
+  state.thinking=false;
+ }
  state.page=page;
  if(location.hash!=='#'+page)history.replaceState(null,'','#'+page);
  render(true);window.scrollTo(0,0);
@@ -528,6 +537,13 @@ function thinkingIcon(busy){
 function assistantPage(){
  const messages=state.messages.map((entry,index)=>`<div class="message-turn"><div class="message-question">${escape(entry.question)}</div>${answerCard(entry,'answer-'+index)}</div>`).join('');
  return `<div class="card ai-grid"><section class="ai-chat" aria-label="查账对话">
+  <div class="ai-chat-head">
+   <div><h2>AI 查账</h2><p class="micro">流式回答，模型可随时切换</p></div>
+   <div class="ai-chat-controls">
+    ${button('new-chat','新对话','add','plain')}
+    <div data-ai-mode-root id="assistant-ai-mode"></div>
+   </div>
+  </div>
  ${messages?`<div class="messages" aria-live="polite">${messages}</div>`:`<div class="ai-welcome"><h2>想查哪笔账？</h2><p class="micro">可以问金额、支出排行或预算使用情况。</p></div>`}
  <div class="ai-prompts">${quickQuestions.map(text=>suggestion(text)).join('')}</div>
  <div class="ai-form-wrap"><form class="chat-form" id="chat-form" aria-busy="${state.thinking}">${thinkingIcon(state.thinking)}<input name="question" aria-label="输入查账问题" placeholder="例如：这个月餐饮花了多少？" maxlength="150" required ${state.thinking?'disabled':''}><button class="primary" type="submit" ${state.thinking?'disabled':''}>${icon('send',16)} 发送</button></form></div>
@@ -540,9 +556,17 @@ function assistantPage(){
 function answerCard(entry,amountKey='home-answer-'+entry.question){
  const data=entry.result;
  if(!data)return '<section class="answer answer-loading" role="status">正在查找账本记录…</section>';
+ if(data.kind==='streaming'){
+  const notice=data.notice?.text?`<p class="ai-stream-notice">${escape(data.notice.text)}</p>`:'';
+  return `<section class="answer ai-streaming" data-stream-key="${escape(data.streamKey)}" aria-busy="true">
+   <div class="ai-stream-stage" role="status" aria-live="polite"><span class="ai-stream-dot"></span>${escape(data.stage||'正在判断这句话…')}</div>
+   ${data.answer?`<p class="ai-stream-text">${escape(data.answer)}<span class="ai-stream-caret" aria-hidden="true"></span></p>`:'<p class="ai-stream-placeholder">正在准备回答…</p>'}
+   ${notice}
+  </section>`;
+ }
  if(data.kind==='failed')return `<section class="answer" role="alert"><p>${escape(data.text||'查账暂时失败。')}</p>${button('ask','重试','next','plain',`data-question="${escape(entry.question)}"`)}</section>`;
- if(data.kind==='chat')return `<section class="answer"><p>${escape(data.answer||'没太听懂，可以换个说法。')}</p></section>`;
- if(data.kind==='draft')return `<section class="answer"><p>${escape(data.answer||'已生成记账草稿，请到首页核对。')}</p>${button('draft-to-home','去首页记账','next','plain',`data-question="${escape(entry.question)}"`)}</section>`;
+ if(data.kind==='chat')return `<section class="answer"><p>${escape(data.answer||'没太听懂，可以换个说法。')}</p>${entry.streamNotice?`<p class="ai-stream-notice">${escape(entry.streamNotice)}</p>`:''}</section>`;
+ if(data.kind==='draft')return `<section class="answer"><p>${escape(data.answer||'已生成记账草稿，请到首页核对。')}</p>${entry.streamNotice?`<p class="ai-stream-notice">${escape(entry.streamNotice)}</p>`:''}${button('draft-to-home','去首页记账','next','plain',`data-question="${escape(entry.question)}"`)}</section>`;
  if(data.kind==='budget'||data.kind==='adjust'){
   const rows=data.caps.map(({budget})=>budgetComparison(budget,data.month)).join('');
   return `<section class="answer"><div class="micro inline">${icon('budget',15)} ${monthLabel(data.month)}</div><h3>${escape(data.title)}</h3>
@@ -559,7 +583,7 @@ function answerCard(entry,amountKey='home-answer-'+entry.question){
   const category=categoryFromApi(item.category,understood.type);
   return `<div class="category-row">${catMark(category)}<span>${escape(item.category)}</span><span class="money">${money(item.amount)}</span></div>`;
  }).join('');
- return `<section class="answer"><p>${escape(data.answer)}</p>${amount}${count}<p class="micro">系统理解：${escape(scope)}</p>
+ return `<section class="answer"><p>${escape(data.answer)}</p>${amount}${count}<p class="micro">系统理解：${escape(scope)}</p>${entry.streamNotice?`<p class="ai-stream-notice">${escape(entry.streamNotice)}</p>`:''}
  ${ranking?`<div class="answer-insights">${ranking}</div>`:''}${entry.stale?'<p class="micro">账本已有更新，可重新提问获取最新统计。</p>':''}</section>`;
 }
 const budgetKeywords={food:/餐饮|吃饭|午饭|晚饭|早饭|早餐|午餐|晚餐|饭|奶茶|咖啡|外卖|食堂|餐厅|饮料|聚餐/,travel:/交通|地铁|公交|打车|高铁|车费|网约车|出行|滴滴/,shop:/购物|超市|生活用品|网购|衣服|淘宝|京东|鞋/,rent:/居住|房租|住宿|水电|宿舍/,fun:/娱乐|电影|游戏|演唱会/,health:/医疗|医院|药|健康/,study:/学习|教育|教材|课程|书/,other:/其他/};
@@ -646,16 +670,95 @@ async function requestAnswer(question,month){
  const scoped=question.replace(/所选月份/g,month.replace('-','年')+'月');
  return askApi(scoped,month);
 }
+function mountAiModeControls(){
+ const modeApi=window.FinoraAiMode;
+ if(!modeApi)return;
+ document.querySelectorAll('[data-ai-mode-root]:not([data-ai-mode-initialized])').forEach(root=>{
+  root.dataset.aiModeInitialized='1';
+  modeApi.init(root);
+ });
+}
+function streamCard(entry){
+ const key=entry.result?.streamKey;
+ if(!key)return;
+ const node=Array.from(document.querySelectorAll('[data-stream-key]')).find(item=>item.dataset.streamKey===key);
+ if(node)node.outerHTML=answerCard(entry,key);
+}
+function finishInterruptedStream(entry,fallbackText){
+ if(!entry||!entry.result||entry.result.kind!=='streaming')return;
+ const text=entry.result.answer||'';
+ entry.streamNotice=entry.result.notice?.text||fallbackText;
+ entry.result=text?{kind:'chat',answer:text}:{kind:'failed',text:entry.streamNotice};
+}
+function finishCompletedStream(entry,stream){
+ const done=stream.done;
+ if(!done)return false;
+ entry.streamNotice=stream.notice?.text||'';
+ if(done.kind==='query'){
+  const query=validateQueryResult(done.result);
+  entry.result={...query,answer:guardQueryAnswer(query.answer,query.data),kind:'query'};
+ }else if(done.kind==='draft'){
+  if(!Array.isArray(done.drafts)||!done.drafts.length)throw new Error('流式草稿响应缺少 drafts。');
+  const drafts=done.drafts.map(item=>parseShapeToDraft(item,'记账草稿'));
+  entry.result={kind:'draft',answer:`已生成 ${drafts.length} 笔草稿，请到首页核对。`,drafts};
+ }else if(done.kind==='chat'){
+  const answer=done.result?.answer||stream.answer||'';
+  if(!answer.trim())throw new Error('流式聊天响应缺少 answer。');
+  entry.result={kind:'chat',answer};
+ }else{
+  throw new Error('流式 done.kind 与接口契约不符。');
+ }
+ return true;
+}
+async function streamAssistantAnswer(question,entry){
+ const streamApi=window.FinoraChatStream;
+ if(!streamApi)throw new Error('流式客户端未加载，请刷新页面重试。');
+ const stream={
+  kind:'streaming',
+  streamKey:'stream-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7),
+  stage:'正在判断这句话…',
+  answer:'',
+  sessionId:state.chatSessionId||''
+ };
+ entry.result=stream;
+ if(state.page==='assistant')render();
+ const controller=new AbortController();
+ activeAssistantStream={controller,entry};
+ await streamApi.streamChat({
+  question,
+  month:entry.month,
+  sessionId:state.chatSessionId||undefined,
+  signal:controller.signal,
+  onEvent(name,data){
+   streamApi.dispatch(stream,name,data);
+   if(name==='session'&&stream.sessionId)state.chatSessionId=stream.sessionId;
+   if(name==='done'){
+    finishCompletedStream(entry,stream);
+    return;
+   }
+   if(name==='stage'||name==='delta'||name==='replace'||name==='notice'||name==='tool_result'||name==='draft')streamCard(entry);
+  },
+  onError(error){
+   if(stream.interrupted)finishInterruptedStream(entry,'连接中断，可重发。');
+   else entry.result={kind:'failed',text:error.message||'流式连接失败，请重试。'};
+  }
+ });
+ if(activeAssistantStream?.controller===controller)activeAssistantStream=null;
+}
 async function ask(question){
  const clean=question.trim();
  if(!clean||state.thinking)return;
  const entry={question:clean,month:state.month,result:null};
  state.messages.push(entry);state.thinking=true;
  if(state.page==='assistant')render();else navigate('assistant');
- try{entry.result=await requestAnswer(clean,entry.month);}
+ try{
+  if(isBudgetQuestion(clean))entry.result=await requestAnswer(clean,entry.month);
+  else await streamAssistantAnswer(clean,entry);
+ }
  catch(error){entry.result={kind:'failed',text:error.message};}
  finally{
   state.thinking=false;
+  if(activeAssistantStream?.entry===entry)activeAssistantStream=null;
   if(state.page==='assistant'){
    render();
    const answer=document.querySelector('.message-turn:last-child .answer');
@@ -673,6 +776,7 @@ function showDialog(title,markup){
  if(opening)dialog.showModal();
  else dialog.querySelector('[data-action="close-dialog"]').focus({preventScroll:true});
  syncRollingAmounts(dialog);
+ mountAiModeControls();
 }
 function releaseReceipt(){if(receiptUrl)URL.revokeObjectURL(receiptUrl);receiptUrl='';receiptFile=null;}
 function openEditor(item,mode='text'){
@@ -858,7 +962,9 @@ async function budgetSubmit(form){
  }finally{savingBudget=false;}
 }
 function settings(){
- showDialog('账本设置',`<p class="muted">当前使用人民币（CNY）。流水和预算由服务器保存，刷新页面会重新读取。图片仅在本地预览。</p><div class="form-actions">${button('refresh-data','重新读取账本','next','secondary')}${button('close-dialog','关闭','close','plain')}</div>`);
+ showDialog('账本设置',`<p class="muted">当前使用人民币（CNY）。流水和预算由服务器保存，刷新页面会重新读取。小票图片会上传到本服务进行识别。</p>
+ <section class="settings-ai"><h3>AI 连接模式</h3><p class="micro">自动优先使用云端，连接失败时切换本地。模式切换只影响当前服务进程。</p><div data-ai-mode-root id="settings-ai-mode"></div></section>
+ <div class="form-actions">${button('refresh-data','重新读取账本','next','secondary')}${button('close-dialog','关闭','close','plain')}</div>`);
 }
 const actions={
  add:()=>openEditor(),
@@ -870,6 +976,11 @@ const actions={
  'home-edit-text':()=>{if(!state.homeChat.saving){state.homeChat.mode='input';renderHomeChat();focusHomeChat();}},
  'home-saved':()=>{const saved=state.homeChat.saved;state.month=saved.month;state.filters={category:'all',type:'all',query:'',ids:saved.ids};navigate('transactions');},
  'draft-to-home':el=>{state.homeChat={text:'',mode:'input'};navigate('home');fillHomeChat(el.dataset.question||'');},
+ 'new-chat':()=>{
+  if(activeAssistantStream)activeAssistantStream.controller.abort();
+  activeAssistantStream=null;state.chatSessionId=null;state.messages=[];state.thinking=false;render();
+  document.querySelector('#chat-form input[name="question"]')?.focus({preventScroll:true});
+ },
  'close-dialog':()=>dialog.close(),
  'open-budget':()=>navigate('budget'),
  'open-answer-budget':async el=>{if(await setMonth(el.dataset.month))navigate('budget');},
