@@ -1216,10 +1216,23 @@ B4.7 B3.6 的 PR 编号以本节为准（旧编号作废）
                       / index.html / app.js / app.css
     PR-5  A + 组长    会话历史联调（依赖 PR-3）
     PR-6  AI 负责人   双模型切换联调（依赖 PR-2）
+    PR-7  B          测试与联调基建：tools/fake_openai.py（假云端 + 失败注入）
+                      + tests/（三档判定黄金集 / 解析层回归 / SSE 直调）
+                      + docs/v6-前端对接说明.md + 部署收口（Dockerfile 的
+                      --workers 1 与 healthcheck、start.bat、docs/部署.md）
 
     依赖顺序不变：PR-0 < PR-1，且 PR-2 / PR-3 必须早于各自的联调 PR。
     B3.6 原文把「ai.py」叫 PR-1、把「组长后端」叫 PR-3，与团队实际分支对不上，
     故整体重编号；原文只作历史对照。
+
+    PR-7 的性质与其它 PR 不同，写清楚免得起争议：
+      - **不阻塞任何人**：只新增 tools/ tests/ docs/，加 Dockerfile/start.bat 两行，
+        不改 backend/*.py、不改前端，因此不需要排进上面的依赖链；
+      - 但 PR-6（双模型切换联调）**建议**等它先合入：云端 401/429/超时/冷却
+        没有假云端注入就没法复现，真 key 也造不出 429；
+      - B 不许改 backend/parser.py 的行为 —— B4.10-1 判「AI 有没有参与」用的是
+        「最终答案 == 规则答案逐字相同」，parser 一动这个判据就跟着漂。
+        真有 parser bug 另开 `fix(parser):` 单，PR 里注明要重跑降级回归。
 
 B4.8 B2.3「只许包在 make_client 一层」的例外
 
