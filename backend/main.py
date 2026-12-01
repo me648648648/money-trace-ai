@@ -18,23 +18,21 @@ v2 · 2026-11-18
 import csv
 import io
 import re
+import uuid
 from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend import db, parser
-from backend.ai import AIError, compose_answer, maybe_fill, ocr_receipt
+from backend import ai, chat_store, chat_stream, db, parser
+from backend.ai import AIError, maybe_fill, ocr_receipt
 
-# v4 新增：意图路由入口。AI 负责人还没交 plan_chat 时这条 import 会失败；
-# 这里降级成 None，保证服务照常启动（和 db.init_db 的 try 是同一个思路）。
-try:
-    from backend.ai import plan_chat as _plan_chat
-except ImportError:
-    _plan_chat = None
+# v5 九 / B-1：三档判定、查账、草稿的唯一实现都在 chat_stream.py，这里只做转发。
+# chat_store 的 8 个函数由 C 交付；骨架文件本身没有副作用，所以模块级 import 是安全的，
+# 未实现的函数由各调用点自己兜（见 /api/chat/stream 的降级逻辑）。
 
 APP_DIR = Path(__file__).resolve().parent.parent
 FRONTEND = APP_DIR / "frontend" / "finora-ai"
@@ -48,6 +46,17 @@ try:
     db.init_db()
 except NotImplementedError:
     pass
+
+
+# v5 九 B3.7-1：chat_store 建表没有别的调用点，必须挂在 startup 上。
+# 与上面的 db.init_db 同一个思路：C 还没交实现时不能让服务起不来。
+# 漏了这段，第一次 POST /api/chat/stream 会报 no such table: sessions。
+@app.on_event("startup")
+def _startup() -> None:
+    try:
+        chat_store.init_sessions()
+    except NotImplementedError:
+        pass
 
 
 # ---------------------------------------------------------------- 全局错误形状
@@ -129,11 +138,8 @@ def _require_type(type_: object, allow_none: bool = False) -> None:
         raise HTTPException(status_code=400, detail="type 只能是 'expense' 或 'income'")
 
 
-def _yuan(cents: int) -> str:
-    """整数分 → 展示用字符串。全程不经过 float，避免 0.1 + 0.2 那种尾数。"""
-    sign = "-" if cents < 0 else ""
-    cents = abs(cents)
-    return f"{sign}{cents // 100}.{cents % 100:02d}"
+# _yuan 已迁到 chat_stream.yuan：查账与流式两条通道共用一份格式化，别在这里再写一遍。
+# _fill_zero 留在本层，它是路由层的补零责任，跟金额格式化无关。
 
 
 def _fill_zero(bucket: dict, keys: list[str]) -> dict:
@@ -161,9 +167,11 @@ def _days_in(month: str) -> list[str]:
 
 
 def _month_range(month: str) -> tuple[str, str]:
-    """'2026-11' -> ('2026-11-01', '2026-11-30')，算预算已用和分类笔数要用。"""
-    days = _days_in(month)
-    return days[0], days[-1]
+    """'2026-11' -> ('2026-11-01', '2026-11-30')，算预算已用和分类笔数要用。
+
+    实现走 chat_stream.month_bounds：查账那边也用它，别再写第二份日期推算。
+    """
+    return chat_stream.month_bounds(month)
 
 
 # ---------------------------------------------------------------- 接口（v2 11 条 + v3 receipt + v4 chat）
@@ -388,51 +396,13 @@ def api_trend(month: str | None = None, type: str = "expense") -> dict:
 
 
 def _query_result(question: str, default_month: str | None = None) -> dict:
-    """查账的核心实现：parser 翻译条件 → db 统计 → 拼 answer。
+    """查账的核心实现已迁到 chat_stream.query_result。
 
-    /api/query 和 /api/chat 的 query 分支共用这一份。不共用就会出现
-    「同一个问句，两个接口回答形状不一样」，那是两份真相。
-
-    default_month 只在 chat 传了 month、而 parser 没认出时间区间时生效：
-    前端停在 10 月问「花了多少」，应该按 10 月算，而不是按服务器当前月。
+    /api/query、/api/chat 的 query 分支、流式 done.result 三处共用同一份，
+    分成三份就会出现「同一个问句，三个接口形状不一样」，那是三份真相。
+    这里保留函数名只作为本层的适配点，别再往里塞逻辑。
     """
-    parsed = parser.parse_question(question)
-    day_from, day_to = parsed["from"], parsed["to"]
-    if default_month and not parsed.get("understood", {}).get("from"):
-        day_from, day_to = _month_range(default_month)
-
-    category = parsed.get("category")
-    type_ = parsed.get("type") or "expense"
-    metric = parsed.get("metric") or "sum"
-
-    _require_type(type_)
-    if metric not in ("sum", "count", "ranking"):
-        raise HTTPException(status_code=500, detail=f"parser 返回了不认识的 metric：{metric!r}")
-
-    if metric == "ranking":
-        rows = db.query_ranking(day_from, day_to, limit=5, type=type_)
-        data = {"items": [{"category": c, "amount": a} for c, a in rows]}
-        kind = "收入" if type_ == "income" else "支出"
-        if rows:
-            body = "、".join(f"{c} {_yuan(a)} 元" for c, a in rows)
-            answer = f"{day_from} 到 {day_to}，{kind}排行：{body}。"
-        else:
-            answer = f"{day_from} 到 {day_to} 没有{kind}记录。"
-    else:
-        amount, count = db.query_sum(day_from, day_to, category, type_)
-        data = {"amount": amount, "count": count}
-        label = category or (parser.INCOME if type_ == "income" else "支出")
-        if metric == "count":
-            answer = f"{day_from} 到 {day_to}，{label}共 {count} 笔。"
-        else:
-            answer = f"{day_from} 到 {day_to}，{label}共 {_yuan(amount)} 元，{count} 笔。"
-
-    return {
-        "answer": compose_answer(question, parsed, data, answer),
-        "understood": {"from": day_from, "to": day_to, "category": category,
-                       "type": type_, "metric": metric},
-        "data": data,
-    }
+    return chat_stream.query_result(question, default_month)
 
 
 @app.post("/api/query")
@@ -448,82 +418,53 @@ def api_query(payload: dict) -> dict:
     return _query_result(question.strip())
 
 
-# ---------------------------------------------------------------- v4 意图路由
+# ---------------------------------------------------------------- v5 意图路由（B-1 三档）
 
-CHAT_FALLBACK = (
-    "没太听懂。可以说「午饭 25」记一笔，或者问「这个月餐饮花了多少」，"
-    "也可以上传小票识别。"
-)
+# 静态兜底与草稿提示已迁到 chat_stream，这里留别名：老代码与文案还能对上名字。
+CHAT_FALLBACK = chat_stream.CHAT_FALLBACK
 
 
-def _ledger_context(month: str) -> dict:
-    """给模型的最小上下文：月份、类别名、有没有预算。
+def _is_question_form(text: str) -> bool:
+    """问句形态：有问号，或含账本疑问词。
 
-    金额、流水明细、商户名一律不出去：它们和「该查账还是该记账」无关，
-    却可能被模型拿去算数，算错就是一张数字对不上的卡片。
+    B-1 的 a 档用它在判金额之前先挡住「预算 500 够吗」—— parse_text 会把 500
+    认成金额，这是现行规则的真实 bug，别把这一条删了。
     """
-    return {
-        "month": month,
-        "categories": _categories(),
-        "has_budget": bool(db.list_budgets(month)),
-    }
+    return _looks_like_question(text)
 
 
-DRAFT_NO_AMOUNT = (
-    "没在句子里找到金额。可以这样说：「午饭 25」「打车 12」，或者直接上传小票。"
-)
+def _chat_kind(question: str, month: str | None) -> tuple[str, str]:
+    """三档判定，实现在 chat_stream.kind_of，词表从本层的 _looks_like_question 注入。
 
-
-def _split_drafts(text: str) -> list[str]:
-    """按标点切分，再把不含金额的片段并到相邻一笔（契约 v5 第八节）。
-
-    「曾博燊去吃了黄金猪脚饭，花了10000块」应合成一笔：前半句没有金额，
-    单独成笔只会得到一张空金额草稿，前端必填校验会把整单卡住。
+    流式与非流式共用同一份判定，否则同一个问题在首页和查账页会给出不同结论。
+    返回 (kind, by)：kind = query|draft|chat，by = rule.amount|model.plan|...
     """
-    parts = [p.strip() for p in re.split(r"[，,、；;\n]+", text) if p.strip()]
-    merged: list[str] = []
-    buffer = ""
-    for part in parts:
-        segment = f"{buffer}，{part}" if buffer else part
-        if parser.parse_text(segment).get("amount") is None:
-            buffer = segment  # 认不出金额：先攒着，等下一个有金额的片段一起解析
-            continue
-        merged.append(segment)
-        buffer = ""
-    if buffer:
-        if not merged:
-            return []  # 整句都没有金额，交给调用方回落 chat
-        merged[-1] = f"{merged[-1]}，{buffer}"  # 末尾没有金额：并回最后一笔
-    return merged
+    return chat_stream.kind_of(question, month, _looks_like_question)
 
 
-def _draft_response(text: str) -> dict:
-    """一句话 → 草稿列表。按标点切分，不含金额的片段并到相邻一笔。
-
-    切分放路由层而不是模型：拆分是纯规则，模型只负责说「这是记账」。
-    每项与 /api/parse 的 7 键完全同形，前端可直接复用现有渲染。
-    契约 v5 第八节：drafts 里每一笔的 amount 都非 null；整句没金额时回落 chat。
-    """
-    segments = _split_drafts(text)
-    if not segments:
-        return {"kind": "chat", "answer": DRAFT_NO_AMOUNT}
-    drafts = [maybe_fill(segment, parser.parse_text(segment)) for segment in segments]
-    return {
-        "kind": "draft",
-        "answer": f"生成 {len(drafts)} 笔草稿，请核对金额和分类。",
-        "drafts": drafts,
-    }
+def _chat_answer(question: str) -> str:
+    """闲聊回答。AI 不可用一律回落静态提示（第 13 条 chat 分支仍是 200）。"""
+    reply_fn = getattr(ai, "chat_reply", None)
+    if reply_fn is None:
+        return CHAT_FALLBACK
+    try:
+        answer = reply_fn(question)
+    except Exception:
+        return CHAT_FALLBACK
+    return answer if isinstance(answer, str) and answer.strip() else CHAT_FALLBACK
 
 
 @app.post("/api/chat")
 def api_chat(payload: dict) -> dict:
-    """v4 单轮意图路由：查账 / 记账草稿 / 闲聊。
+    """单轮意图路由：查账 / 记账草稿 / 闲聊。
 
-    判定顺序写死在契约第 13 条，不能重排：
-      a. 问句词或问号 → 查账（不调模型）；
-      b. 有金额      → 草稿（不调模型）；
-      c. 都不成立     → 问模型要一个 action；
-      d. 模型不可用   → 闲聊兜底，绝不默认查账。
+    判定按 B-1 的三档（第 13 条 a~d 已作废）：
+      a. 有金额且不是问句 → 草稿（规则，0ms，不调模型）
+      b. 其余交给 ai.plan_chat
+      c. 模型不可用 → 含问号/疑问词判查账，否则闲聊。**绝不默认查账。**
+
+    草稿切分与查账实现都转发 chat_stream，和流式那条通道是同一份代码，
+    否则同一个问题在首页和查账页会给出不同答案。
     """
     question = payload.get("question") if isinstance(payload, dict) else None
     if not isinstance(question, str) or not question.strip():
@@ -534,31 +475,16 @@ def api_chat(payload: dict) -> dict:
     if month is not None:
         _require_month(month)
 
-    # a. 规则能判的查账，先判掉
-    if _looks_like_question(question):
+    kind, _by = _chat_kind(question, month)
+    if kind == "query":
         return {"kind": "query", **_query_result(question, month)}
-
-    # b. 规则认得金额，就是记账，不需要模型
-    parsed = parser.parse_text(question)
-    if parsed.get("amount") is not None:
-        return _draft_response(question)
-
-    # c. 规则没覆盖，才交给模型；模型只准回一个 action
-    action = None
-    if _plan_chat is not None:
-        try:
-            suggestion = _plan_chat(question, _ledger_context(month or _this_month()))
-            action = suggestion.get("action") if isinstance(suggestion, dict) else None
-        except Exception:
-            action = None  # 超时 / 401 / 403 / 坏 JSON，一律当没判出来
-
-    if action == "query":
-        return {"kind": "query", **_query_result(question, month)}
-    if action == "record":
-        return _draft_response(question)
-
-    # d. 兜底是闲聊，不是查账
-    return {"kind": "chat", "answer": CHAT_FALLBACK}
+    if kind == "draft":
+        draft = chat_stream.draft_response(question)
+        if draft.get("kind") == "draft":
+            return {"kind": "draft", "answer": draft["answer"], "drafts": draft["drafts"]}
+        # 整句认不出金额：回落闲聊，别给前端一张空草稿
+        return {"kind": "chat", "answer": draft.get("answer") or CHAT_FALLBACK}
+    return {"kind": "chat", "answer": _chat_answer(question)}
 
 
 @app.get("/api/budget")
@@ -625,6 +551,137 @@ def api_meta() -> dict:
         "income": parser.INCOME,
         "today": date.today().isoformat(),
     }
+
+
+# ---------------------------------------------------------------- v5 九 流式对话 + 会话历史
+
+_STREAM_HEADERS = {
+    "Cache-Control": "no-cache",
+    "Connection": "keep-alive",
+    "X-Accel-Buffering": "no",   # 反代不许攒包，否则前端要等到最后才见到第一个字
+}
+
+
+def _session_or_new(session_id: object) -> str:
+    """校验 session_id 并拿到可用的会话 id。
+
+    格式非法一律 400（验收第 8 条：「../../etc/passwd」和 33 个字符都不许落库）。
+    chat_store 还没交付时给一个临时 id，保证事件流仍然发得出去、HTTP 不是 500。
+    """
+    if session_id is not None:
+        if not isinstance(session_id, str) or not re.fullmatch(chat_store.SESSION_ID_RE, session_id):
+            raise HTTPException(status_code=400,
+                                detail="session_id 只允许 [A-Za-z0-9_-]{1,32}")
+        try:
+            return chat_store.ensure_session(session_id)
+        except NotImplementedError:
+            return session_id      # C 未交付：先按原 id 走，历史写不进去而已
+    try:
+        return chat_store.new_session()
+    except NotImplementedError:
+        return uuid.uuid4().hex[:12]
+
+
+@app.post("/api/chat/stream")
+def api_chat_stream(payload: dict) -> StreamingResponse:
+    """第 15 条：流式意图路由 + 会话（SSE）。
+
+    只有三种情况返回 400：question 为空 / month 不是 YYYY-MM / session_id 格式非法。
+    其余任何失败都在事件流内降级成 notice + done，**禁止 500**。
+    """
+    question = payload.get("question") if isinstance(payload, dict) else None
+    if not isinstance(question, str) or not question.strip():
+        raise HTTPException(status_code=400, detail="question 不能为空")
+    question = question.strip()
+
+    month = payload.get("month") if isinstance(payload, dict) else None
+    if month is not None:
+        _require_month(month)
+
+    session_id = _session_or_new(payload.get("session_id") if isinstance(payload, dict) else None)
+
+    events = chat_stream.chat_events(
+        question,
+        session_id,
+        month or _this_month(),
+        looks_like_question=_looks_like_question,
+    )
+    return StreamingResponse(events, media_type="text/event-stream", headers=_STREAM_HEADERS)
+
+
+@app.get("/api/sessions")
+def api_sessions(limit: int = 50) -> dict:
+    """第 16 条：会话列表，按 updated_at 倒序；limit 夹在 1~200。"""
+    return {"items": chat_store.list_sessions(max(1, min(200, int(limit))))}
+
+
+@app.post("/api/sessions")
+def api_session_create() -> dict:
+    """第 17 条：新建空会话。不写任何消息，等用户第一句话到达再填。"""
+    return {"id": chat_store.new_session(), "title": "新对话"}
+
+
+@app.get("/api/sessions/{session_id}")
+def api_session_detail(session_id: str) -> dict:
+    """第 18 条：回放。payload 已存好，直接复原卡片，不重跑模型、不重查库。"""
+    if not re.fullmatch(chat_store.SESSION_ID_RE, session_id):
+        raise HTTPException(status_code=400, detail="session_id 只允许 [A-Za-z0-9_-]{1,32}")
+    detail = chat_store.session_detail(session_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"没有 id={session_id} 的会话")
+    return detail
+
+
+@app.delete("/api/sessions/{session_id}")
+def api_session_delete(session_id: str) -> dict:
+    """第 19 条：只删 sessions.db 里的行，**绝不触碰 ledger.db**。"""
+    if not re.fullmatch(chat_store.SESSION_ID_RE, session_id):
+        raise HTTPException(status_code=400, detail="session_id 只允许 [A-Za-z0-9_-]{1,32}")
+    if not chat_store.delete_session(session_id):
+        raise HTTPException(status_code=404, detail=f"没有 id={session_id} 的会话")
+    return {"deleted": True, "id": session_id}
+
+
+# ---------------------------------------------------------------- v5 九 自检 + 双模型
+
+@app.get("/api/health")
+def api_health() -> dict:
+    """第 20 条：自检。只回模型名，绝不回 key / base_url。"""
+    return chat_stream.health()
+
+
+@app.get("/api/ai/mode")
+def api_ai_mode_get() -> dict:
+    """B2.5：当前模式。AI 关闭时返回 stub，前端据此隐藏/禁用切换按钮。"""
+    return chat_stream.ai_mode_state()
+
+
+# B2.7 安全边界：出现这些字段直接拒 —— 否则等于给浏览器一个 SSRF 代理，
+# 还把 key 的填写权交了出去。
+_AI_MODE_FORBIDDEN = ("base_url", "api_key", "model", "url")
+
+
+@app.put("/api/ai/mode")
+def api_ai_mode_put(payload: dict) -> dict:
+    """B2.6：切模式。只改进程内内存，不写 .env、不写任何数据库（B2.7 / B2.10）。
+
+    错误形状用全仓统一的 {"detail": ...}，没有采用 B2.6 写的 {"ok","reason"}：
+    v5 第 27~28 行要求全仓错误一律 detail，这条偏差在 PR 里说明。
+    """
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    for key in _AI_MODE_FORBIDDEN:
+        if key in payload:
+            raise HTTPException(status_code=400,
+                                detail=f"不接受字段 {key}：这个接口只收 mode 枚举")
+    mode = payload.get("mode")
+    if mode not in ("auto", "cloud", "local"):
+        raise HTTPException(status_code=400, detail="mode 只能是 auto / cloud / local")
+    try:
+        return chat_stream.set_ai_mode(mode)
+    except NotImplementedError as exc:
+        # ai.set_mode 还没交付：明确告诉调用方，而不是假装切换成功
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ---------------------------------------------------------------- 静态页面
