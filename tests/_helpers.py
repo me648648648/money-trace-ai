@@ -88,6 +88,9 @@ class IsolatedCase(unittest.TestCase):
         "AI_JSON_MODE": "0",
         "AI_RETRIES": "0",
         "AI_DEBUG": "0",
+        "AI_VISION_BASE_URL": "",
+        "AI_VISION_MODEL": "",
+        "AI_VISION_API_KEY": "",
     }
 
     def setUp(self) -> None:

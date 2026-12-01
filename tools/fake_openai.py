@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -216,7 +217,14 @@ def _openai_body(content: str) -> dict:
 class Handler(BaseHTTPRequestHandler):
     server_version = "FakeOpenAI/1.0"
 
-    # 降噪：不要每个请求都往 stderr 刷日志
+    # 每请求一行，联调时能直接看到注入的状态码
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        mode = getattr(self, "_mode", "")
+        suffix = f" mode={mode}" if mode else ""
+        print(f"[fake_openai] {self.command} {self.path} -> {code}{suffix}",
+              file=sys.stderr, flush=True)
+
+    # 连接异常（客户端超时断开等）不刷屏
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
         pass
 
@@ -294,6 +302,7 @@ class Handler(BaseHTTPRequestHandler):
 
         behavior = STATE.take()
         mode = behavior["mode"]
+        self._mode = mode
         delay = behavior["delay"]
 
         if mode == "timeout":
