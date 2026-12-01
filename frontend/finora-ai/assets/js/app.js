@@ -739,7 +739,7 @@ async function streamAssistantAnswer(question,entry){
    if(name==='stage'||name==='delta'||name==='replace'||name==='notice'||name==='tool_result'||name==='draft')streamCard(entry);
   },
   onError(error){
-   if(stream.interrupted)finishInterruptedStream(entry,'连接中断，可重发。');
+   if(stream.interrupted||stream.answer)finishInterruptedStream(entry,'连接中断，可重发。');
    else entry.result={kind:'failed',text:error.message||'流式连接失败，请重试。'};
   }
  });
