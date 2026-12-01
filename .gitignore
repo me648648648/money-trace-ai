@@ -234,6 +234,9 @@ venv/
 # 数据库
 data/*.db
 data/*.db-journal
+# SQLite WAL 模式产生的旁路文件：里面有真实数据，漏了就会被 git add -A 带进去
+data/*.db-wal
+data/*.db-shm
 # 自动备份的数据库副本（含真实账目，绝不入库）
 data/backup/
 

@@ -659,4 +659,470 @@ v4 第 13 条写的是「按 [，,、；;\n] 切分，每段 parse_text」。实
 4. 整句都认不出金额时，返回 kind=chat，answer 提示「没在句子里找到金额」，
    不返回空金额的 drafts。
 
+============ v5 九、口径补充 ============
+
+（v2–v5 第一节继续有效，下面七条是新增）
+
+流式是第 13 条的「看得见过程」版本，不是新语义
+    同一句话走 /api/chat 和 /api/chat/stream，kind 必须一致（除第六条修订）。
+    两条通道共用一套判定顺序、一套问句词表、一套草稿切分规则（v5 第八节）。
+    区别只有三个：过程事件、逐字输出、多轮历史。
+    禁止为了流式另写一套意图判断 —— 那是 v4 第 10 条禁止前端猜意图的同类错误。
+
+先算数，后说话
+    任何数字在进入模型之前必须已经由 db 算出，并通过 tool_result 事件发给前端。
+    模型在 delta 里说的数字，必须能在本轮的 tool_result 里找到；
+    找不到 → 发 replace 事件把整段换成规则答案，并附带 notice(code=guard)。
+    这条是 v3「模型不参与算术」在流式场景下的具体化。
+
+会话历史是可选能力，且与账本物理隔离
+    不给 session_id 就新开一条会话，id 由服务端生成并在第一个 session 事件里下发。
+    会话历史存 data/sessions.db，账本存 data/ledger.db，两个文件互不引用：
+    删掉 sessions.db 只丢聊天记录；ledger.db 的备份/迁移/导出完全不受影响。
+    /api/sessions 系列不参与 /api/export，不进 CSV，也不进 data/backup。
+
+事件只增不改
+    事件类型一旦广播出去，字段不许删、不许改语义；要加字段必须升版本。
+    前端遇到不认识的事件必须忽略，不许抛错、不许整条流中断。
+
+AI 关闭时流式仍然可用
+    AI_ENABLED=0：不发 delta，跳过 stage 的模型环节，规则答案一次发完 + done。
+    HTTP 仍然 200，事件序列仍然完整（缺 delta 不算违约）。
+    详见本段第七节降级矩阵。
+
+闲聊不再劝人记账
+    kind=chat 的答案由模型正常生成，不限 1~3 句，篇幅按问题需要。
+    禁止在闲聊答案里主动推销「你可以记一笔」「你可以问我花了多少」这类引导，
+    也不许附记账示例；只有用户主动问起才答。
+    唯一的硬约束：闲聊答案里不得出现金额 / 笔数（正则见第三节 _MONEY_CLAIM_RE），
+    出现即判违约，回落静态提示 —— 因为闲聊没有 tool_result 可以核对。
+
+护栏只标记，不替换（query 分支）
+    tool_result 与最终答案不一致时：先发 notice 把差异说清楚，再决定是否 replace。
+    绝不允许「悄悄把用户的数字改掉」而不留痕。
+
+============ v5 九、HTTP 接口（15~20 条，新增） ============
+
+v2–v5 的 14 条全部保留，形状不变。以下 6 条全部新增。
+
+15. POST /api/chat/stream —— 流式意图路由 + 会话（新增）
+    请求 JSON：
+      {"question": 非空字符串,
+       "month": "YYYY-MM"          可选，同第 13 条,
+       "session_id": "..."         可选，不给 = 新会话}
+    session_id 只允许 [A-Za-z0-9_-]{1,32}，由服务端生成，前端不得自造。
+    400（仅三种）：question 空 / month 不是 YYYY-MM / session_id 格式非法。
+    其余任何失败一律 200 + 事件流内降级，禁止 500。
+    AI_ENABLED=0 仍 200（见第七节）。
+
+    响应头：
+      Content-Type: text/event-stream
+      Cache-Control: no-cache
+      X-Accel-Buffering: no        （反代不许攒包）
+      Connection: keep-alive
+
+    帧格式固定为三行，data 必须是单行合法 JSON：
+      event: <名字>
+      data: <JSON>
+      （空行结尾）
+
+    事件表（顺序固定，done 必发且只发一次，error 事件不允许存在）：
+
+      session      {"session_id": str, "round": 1..n}          第一个事件，必有
+      stage        {"text": str}                               进度文案，0~n 个
+      plan         {"kind": "query|draft|chat",
+                    "by": "rule.question|rule.amount|model.plan|fallback",
+                    "tool": str|null}                          判定结果，必有 1 个
+      tool_call    {"tool": str, "args": {..}}                 query 分支，0~n
+      tool_result  {"tool": str, "label": str,
+                    "summary": str, "data": {..}}              query 分支，与 tool_call 配对
+      draft        {"items": [parse 7 键...],
+                    "total_amount": 整数分}                    draft 分支，必有 1 个
+      delta        {"text": str}                               增量文本，0~n（AI 关闭时 0 个）
+      notice       {"code": "guard|fallback|degraded|interrupted",
+                    "text": str}                               提示，0~n
+      replace      {"answer": str}                             整段替换此前所有 delta，0~1
+      done         {"kind": "query|draft|chat", "round": int,
+                    "ms": int, "result": {..} 或 "drafts": [..]}
+
+    done.result 的形状与第 13 条对应分支逐字段相同（query 时含 answer/understood/data，
+    chat 时含 answer）。前端拿 done 就能覆盖流式过程中的临时状态，不必依赖 delta。
+
+16. GET /api/sessions —— 会话列表（新增）
+    查询参数：limit，默认 50，夹在 1~200。
+    返回 200：{"items": [{"id": str, "title": str, "created_at": "YYYY-MM-DD HH:MM:SS",
+                          "updated_at": 同上, "turns": int}]}
+    按 updated_at 倒序。title 取第一条用户消息前 20 字，空会话为「新对话」。
+
+17. POST /api/sessions —— 新建空会话（新增）
+    请求体可省略。返回 200：{"id": str, "title": "新对话"}。
+    不写任何消息；用户第一句话到达前，它就是一个空壳。
+
+18. GET /api/sessions/{id} —— 回放（新增）
+    返回 200：{"id", "title", "created_at", "updated_at",
+              "messages": [{"role": "user|assistant", "text": str,
+                            "kind": "chat|query|draft", "payload": {...}|null,
+                            "at": "YYYY-MM-DD HH:MM:SS"}]}
+    payload 存的是当时那一轮的结构（query 的 data / draft 的 items），
+    回放时直接复原卡片，不重跑模型、不重查库。
+    id 格式非法 → 400；不存在 → 404 + {"detail": "没有 id=xxx 的会话"}。
+
+19. DELETE /api/sessions/{id} —— 删会话（新增）
+    返回 200：{"deleted": true, "id": str}；不存在 → 404。
+    只删 sessions.db 里的行，绝不触碰 ledger.db。
+
+20. GET /api/health —— 自检（新增）
+    返回 200：{"ai": {"enabled": bool, "mode": "cloud|stub|off",
+                     "configured": bool, "model": str},
+              "sessions": int, "ledger": {"transactions": int}}
+    model 只返回模型名，任何情况下都不返回 key / base_url 里的凭据。
+
+============ v5 九、Python 函数 ============
+
+parser.py：不变（B 不改任何代码）。
+db.py：不变（C 无需新增 SQL —— month_summary / category_totals / daily_totals /
+       query_sum / query_ranking / list_budgets / count_rows / list_rows 已够用）。
+       若将来加「按关键词搜流水」的专用函数，走 v5 七节的加法迁移。
+
+ai.py（AI 负责人）新增两个入口，原有 4 个签名不变：
+    chat_reply(question: str, history: list[dict] | None = None) -> str
+        闲聊回答。history 每项 {"role": "user|assistant", "text": str}，
+        最多 12 条、单条 500 字（超出截断，不报错）。
+        AI 关闭 / 未配置 / 超时 / 401 / 非 JSON / 空答案 / 含金额笔数（_MONEY_CLAIM_RE）
+        一律 raise AIError，由 main.py 回落静态提示（第 13 条 chat 分支仍 200）。
+        返回纯字符串，不返回 JSON，不带 markdown 代码块围栏。
+
+    chat_reply_stream(question: str, history: list[dict] | None = None) -> Iterator[str]
+        逐段 yield 增量文本（不含 SSE 帧格式，只出纯文本片段）。
+        首包前失败 raise AIError；首包之后中途失败 yield 一个空串表示中断，
+        由 chat_stream.py 发 notice + replace，不向上抛。
+        AI 关闭时 raise AIError（调用方按第七节降级）。
+        内部不许自己加「元/笔」之类的话术，也不许改写调用方给的数字。
+
+    护栏正则 _MONEY_CLAIM_RE（ai.py 内部常量，契约只约定语义）：
+        命中「数字 + 元/块/角/分」「数字 + 笔/条」即判为声明了金额或笔数。
+        纯数字（「2026 年」「3 个方法」）放行，避免误伤。
+
+新增文件 backend/chat_stream.py（归属：组长；编排层，不做 HTTP 服务）
+    chat_events(question, session_id, month, *, looks_like_question) -> Iterator[str]
+        SSE 帧生成器。只 import ai / db / parser / chat_store，不自己拼账本 SQL。
+        looks_like_question 由 main.py 传入，词表只有 main.py 一份（v4 第 8 条）。
+    health() -> dict
+        第 20 条的实现。
+    内部约定：事件顺序由它保证；任何异常都要转成 notice + done，不许冒出生成器。
+
+新增文件 backend/chat_store.py（归属：C；SQL 例外条款）
+    **这是全项目第二个允许写 SQL 的文件**，只准读写 data/sessions.db，
+    禁读 ledger.db、禁 join 账本表、禁出现在 /api/export 与 data/backup 里。
+    init_sessions() -> None
+    new_session() -> str                        id 为 12 位十六进制
+    ensure_session(session_id) -> str           不存在则建（用于前端传来的旧 id）
+    append(session_id, role, text, kind, payload=None) -> None
+    context(session_id, turns=6) -> list[dict]  取最近 6 轮，供模型做多轮
+    list_sessions(limit=50) -> list[dict]       第 16 条
+    session_detail(session_id) -> dict | None   第 18 条
+    delete_session(session_id) -> bool          第 19 条
+    表结构：
+      sessions(id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT)
+      messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT,
+               text TEXT, kind TEXT, payload TEXT, at TEXT)
+    payload 用 JSON 字符串存，读出时 json.loads 失败按 null 处理（不许 500）。
+
+============ v5 九、前端约定 ============
+
+- 只认本节事件表；不认识的事件忽略。收到 done 之前不许把消息标成「已完成」。
+- 流式请求用 fetch + ReadableStream 读，不用 EventSource：
+  EventSource 只能 GET，而我们要 POST 带 body。CSP 的 connect-src 'self' 已允许。
+- 允许在浏览器里拼接已收到的文本，但不许做数字换算：金额一律用 tool_result /
+  draft / done 里的整数分，前端只除 100。
+- 会话 id 只从 session 事件取；刷新页面后用 GET /api/sessions 恢复最近一条。
+- 断流（用户切页、网络断）：保留已收到的文本，追加一行「连接中断，可重发」，
+  不收 done，不留半截草稿。
+- 新脚本必须放 assets/js/ 下并用 <script src> 引入：index.html 的 CSP 是
+  script-src 'self'，内联脚本会被浏览器直接拦掉。
+- 查账页会话条最多显示 8 条，超出只显示「查看全部」；删除要二次确认。
+
+============ v5 九、验收用例 ============
+
+1. curl -N POST /api/chat/stream {"question":"这个月花得最多的是哪类？"}
+   → 事件序列 session→stage→plan(kind=query)→tool_call→tool_result→delta*→done
+   → done.result.data 与 POST /api/query 同形，金额等于库里实际值。
+2. {"question":"午饭25，打车18，书45"} → plan(kind=draft) → draft 事件 3 笔，
+   total_amount=8800，与逐笔相加一致。
+3. {"question":"通货膨胀是怎么形成的"} → plan(kind=chat) → delta 正常段落，
+   不含「记一笔 / 记账 / 你可以问我」等引导语，不含「元 / 笔」的数字。
+4. 同一 session_id 连发两轮，第二轮答案能接上第一轮话题（多轮上下文生效）。
+5. GET /api/sessions → 刚聊的会话在列，updated_at 倒序。
+6. GET /api/sessions/{id} → messages 条数 = 2×轮数，payload 能复原卡片。
+7. DELETE /api/sessions/{id} → {"deleted": true}；再 GET → 404。
+8. session_id="../../etc/passwd" 或 33 个字符 → 400，不落库。
+9. month="2026-13" → 400；question="" → 400。
+10. AI_ENABLED=0 重启：用例 1 仍出 tool_result + done（无 delta）；用例 3 只发
+    notice(code=degraded) + done，前端显示静态提示，HTTP 全 200。
+11. 模型乱说数字（把 tool_result 的 163 说成 193）：必须出现 notice(code=guard)，
+    replace 后的答案与 tool_result 一致。
+12. 删掉 data/sessions.db 再启动：服务正常，GET /api/sessions 返回空列表，
+    ledger.db 的流水条数不变。
+
+============ v5 九、改动规则 ============
+
+v2 第四节、v3 第四节、v4 第五节、v5 第六节继续有效。新增六条：
+
+15. 第 13 条 a 项修订：判问句词前先把问号去掉再判。
+    「你觉得我该学点什么？」「那你说我先改哪件比较实在？」这类句子不再判查账，
+    交给 plan_chat 判；真账本问题（「我是不是花超了？」）由模型判成 query。
+    只改 a 项的触发条件，b/c/d 顺序不变。此修订**同时适用于 /api/chat**，
+    两条通道口径必须一致（否则同一个问题在首页和查账页答案不同）。
+16. chat_stream.py 的事件顺序、降级路径由组长负责；AI 负责人只交
+    chat_reply / chat_reply_stream 两个函数，不碰事件层。
+17. chat_store.py 归 C，但只许碰 data/sessions.db；往 ledger.db 写一个字节都算违约。
+18. 前端只许改 frontend/finora-ai/**；新增 js 文件必须在 index.html 里用
+    <script src> 引入，禁止内联脚本（CSP）。
+19. 会话历史不做跨设备同步、不做云端备份；它就是本机 SQLite 文件。
+20. 本节写死的事件名 / 字段名，前端不许自行改名适配（延续 v5 第 13 条精神）。
+
+============ v5 九、降级矩阵 ============
+
+| 场景 | /api/chat（第 13 条） | /api/chat/stream（第 15 条） |
+| --- | --- | --- |
+| AI_ENABLED=0 · 查账 | query 规则答案 | plan + tools + notice(degraded) + done，无 delta |
+| AI_ENABLED=0 · 记账 | draft | plan + draft + done，无 delta |
+| AI_ENABLED=0 · 闲聊 | 静态 CHAT_FALLBACK | plan(chat) + notice(degraded) + done |
+| 模型超时 / 401 / 403 | kind=chat + 静态提示 | notice(degraded) + done，HTTP 200 |
+| 流式中途断（首包后） | 不适用 | notice(interrupted)，已收文本保留，不发 done |
+| 模型答案含编造数字 | answer 退回规则答案 | notice(guard) + replace |
+| session_id 格式非法 | 不适用 | 400，不落库 |
+| sessions.db 打不开 | 不适用 | 200，事件照发，notice(degraded)，不写历史 |
+
+============ v5 九、增补 B-1：意图判定（决策 3，替换第 13 条 a~d）============
+
+B1.1 判定顺序改为三档，**第 13 条 a~d 全部作废**，两条通道共用同一个 _chat_kind()：
+
+    a. 记硬账（规则，0ms，不调模型）
+       条件：parser.parse_text(question).amount 不为 None，**且** 句子不是问句形态
+             （无问号，且不含账本疑问词）
+       → 返回 draft（kinds=draft，by=rule.amount）
+
+       反例（必须走 b，不许判记账）：「预算 500 够吗」
+       —— parse_text 会把 500 认成金额，这是现行规则的真实 bug。
+
+    b. 其余全部交给模型（ai.plan_chat）
+       action=query → 查账（by=model.plan）
+       action=record → 草稿（by=model.plan）
+       action=chat  → 闲聊（by=model.plan）
+
+    c. 模型不可用（AI_ENABLED=0 / 超时 / 401 / 403 / 坏 JSON / action 非法）
+       → 规则兜底：含问号或账本疑问词 → query（by=rule.question）；
+                    否则 chat（by=fallback）
+       **绝不默认查账**（延续 v4 第 13 条 d 项精神）。
+
+B1.2 为什么不是「规则优先」（实测数据，2026-11-30）
+
+    24 句常规语料（8 查账 / 7 记账 / 9 闲聊）：模型 24/24 全对，平均 2.87s/句。
+    13 句专挑规则死穴的难例：模型 8/13，但错的那几条规则**也一样错**：
+
+      「今天几号了？」            规则必判查账（有问号），模型判 chat ✅
+      「你觉得 7 和 13 哪个数字吉利？」 规则必判查账，模型判 chat ✅
+      「我是不是该省点钱了」        规则判不了（无问号无问句词），模型判 query ✅
+      「支付宝账单能不能导入」      同上，模型判 query ✅
+      「预算 500 够吗」            规则判成记账草稿 ❌，模型判 query ✅（现行 bug）
+      「100」                    模型犹豫判成 chat ❌，规则 100% 判对 ✅
+
+    结论：**金额是确定性信号，留规则；问句形态是启发式，必须退位。**
+
+B1.3 plan.by 口径（常量在 chat_stream.BY_*，前端按它显示徽标）
+
+    rule.amount      a 档命中
+    model.plan       b 档，模型判出
+    fallback         c 档，模型不可用（无问句特征）
+    rule.question    **只允许在 c 档出现**，正常路径出现即违约
+
+B1.4 提示词要求（AI 负责人，CHAT_PLAN_TEMPLATE 补两条反例）
+
+    5. 问日期、天数、政策、常识、天气这类与账本无关的问题，一律 chat。
+       例：「今天几号了？」「2026 年 11 月有多少天」「助学金一般多少啊」→ chat
+    6. 只给出金额、没有别的词的短句，按 record 处理。
+       例：「100」「50块」→ record
+
+B1.5 代价（必须认下来，别在联调时才发现）
+
+    查账问题延迟从 0ms 变成 1~3s（本地 7B 实测 2.87s）。缓解：
+    /api/chat/stream 立刻发 stage「正在判断这句话是记账还是查账…」；
+    /api/chat（非流式）的额外延迟是这条决策唯一的真实成本。
+
+============ v5 九、增补 B-2：双模型与运行时切换（新增第 21 条）============
+
+B2.1 模式（AI_MODE 从 2 值扩到 4 值；向下兼容：不填仍是 cloud，老 .env 不用改）
+
+    auto   云端优先，失败自动切本地（**演示默认**）
+    cloud  只走云端，失败直接 fail-open（现有行为）
+    local  只走本地
+    stub   不联网，规则伪装（现有，保留做完全离线演练）
+
+B2.2 回落链
+
+    结构化（plan_chat / maybe_fill）：cloud → local → stub → 规则结果
+    闲聊（chat_reply）：              cloud → local → 静态提示
+    视觉（ocr_receipt）：              cloud → 本地**仅当 AI_VISION_FALLBACK=1**，默认不回落
+
+    stub 只对「要 JSON 的结构化任务」有意义（返回的是 suggestion JSON，不是聊天文本），
+    所以聊天链里不接 stub —— 别照着结构化链子接错。
+
+B2.3 兜底实现位置（硬性）
+
+    **只许包在 ai.make_client() 一层**，返回 FallbackClient。
+    理由：plan_chat / maybe_fill / compose_answer / ocr_receipt 四处全是
+    `client or make_client(...)`，包一层即全局生效。
+    **不许**在任何业务函数里各写一遍 if-else 回落。
+
+B2.4 判据与冷却（禁止 ping 外网）
+
+    云端抛任何 AIError → 记 last_failure（时间 + 原因），切本地；
+    冷却期（AI_FALLBACK_COOLDOWN，默认 60s）内不再试云端，直接用本地；
+    冷却后下一句自动重试云端，成功即清空记录，用户无感。
+    冷却必须 > 0：否则断网时每句话都要先等云端超时（8~20s），演示会卡死。
+
+B2.5 GET /api/ai/mode
+
+    200 {"mode": "auto", "effective": "cloud|local|stub",
+         "model": str, "reason": str, "ai_enabled": bool}
+    **不许返回 api_key / base_url。**
+    AI 关闭时 → {"ai_enabled": false, "mode": "stub", "effective": "stub", "model": ""}
+
+B2.6 PUT /api/ai/mode
+
+    请求 {"mode": "auto|cloud|local"}，返回同 GET。
+    400 {"ok": false, "reason": "..."}，触发条件：
+      - mode 不在三个枚举内
+      - 请求体出现 base_url / api_key / model / url 任一字段
+
+B2.7 安全边界（硬性，违反即打回）
+
+    该接口只接受三个枚举字符串，**绝不允许前端指定模型地址或密钥**，
+    否则等于白送一个 SSRF 代理，并把 key 的填写权交给浏览器。
+    该接口只改内存：不写 .env、不写任何数据库、不碰 ledger.db。
+
+B2.8 状态可见性（纯加法，不破坏现有响应形状）
+
+    /api/chat：AI 参与时额外带 "provider": "cloud|local|stub"（可选字段）
+    /api/chat/stream 的 session 事件：额外带 "provider"（可选字段）
+    GET /api/health：加 "ai": {"enabled","mode","effective","model","configured"}
+
+B2.9 新增环境变量（5 个，全部可选，缺省不改变现有任何行为）
+
+    AI_LOCAL_BASE_URL     本地 Ollama 的 /v1，如 http://127.0.0.1:11434/v1
+    AI_LOCAL_MODEL        如 qwen2.5:7b
+    AI_LOCAL_API_KEY      Ollama 一般留空
+    AI_FALLBACK_COOLDOWN  默认 60
+    AI_VISION_FALLBACK    默认 0
+
+    建议同时入库 .env.example（当前仓库**没有**这个文件，新人不知道要配什么）。
+
+B2.10 并发与持久化
+
+    切模式是**进程级全局状态**：多标签页互相覆盖，最后写入者生效（契约层面接受）。
+    **不持久化**，重启回到 .env 的 AI_MODE —— 否则会出现「上次点了本地忘了切回来」。
+    若要持久化只能单独 data/ai_mode.json，且绝不进 /api/export 与 data/backup。
+
+============ v5 九、增补 B-3：归属、骨架与验收 ============
+
+B3.1 文件级归属（与任务拆解一致）
+
+    backend/ai.py           AI 负责人：chat_reply / chat_reply_stream / FallbackClient /
+                            set_mode / effective_state / AIConfig 新字段 / 提示词两条反例
+    backend/main.py         组长：_is_question_form / _chat_kind / 8 个新路由 /
+                            api_chat 判定改造 / health
+    backend/chat_stream.py  组长：chat_events / health / _frame + 事件名与 by 常量
+    backend/chat_store.py   C：8 个函数（SQL 例外，只碰 data/sessions.db）
+    frontend/**             A：chat_stream.js / ai-mode.js / 按钮 / 消息渲染
+    contract.py             组长：本节全部条款
+
+    骨架已落在最终位置，**只有签名和契约引用，一行实现都没有**：
+        backend/chat_store.py · backend/chat_stream.py
+        frontend/finora-ai/assets/js/chat_stream.js · ai-mode.js
+    原地填实现，不许复制出第二份；不许互相抄实现（尤其 FallbackClient 只有一份）。
+
+B3.2 前端两条硬约束
+
+    1. index.html 里是普通 <script defer>，**不是 type="module"**：
+       新增 js 一律 IIFE + 挂 window.FinoraXxx；出现 export / import 即整文件失效。
+    2. 引入顺序必须是：app.js → chat_stream.js → ai-mode.js（全部 defer）。
+
+B3.3 新增验收用例（续接原 12 条）
+
+    - 「预算 500 够吗」→ kind=query，**不许**返回 draft（现行规则的真实 bug）
+    - 「100」→ kind=draft（金额硬信号，不依赖模型是否可用）
+    - 「今天几号了？」→ kind=chat
+    - 「那你说我先从哪件事改比较实在？」→ kind=chat，且能接住上文
+    - AI_ENABLED=0 时「这个月餐饮花了多少」→ 仍 kind=query（c 档兜底生效）
+    - PUT /api/ai/mode {"mode":"gpt-4"} → 400
+    - PUT /api/ai/mode {"mode":"auto","base_url":"http://x"} → 400（安全边界）
+    - auto 模式下把云端地址改成错的：第一句回落 local；第二句起不再等云端超时（冷却生效）
+    - GET /api/ai/mode 的响应里 grep 不到 api_key，也 grep 不到任何 http(s)://
+
+B3.4 第 21 条的降级矩阵（补一张）
+
+    | 场景 | auto 模式表现 |
+    | 云端 401 / 403 / 404（key 或模型名错） | 记失败 → 走本地；本地正常则用户无感 |
+    | 云端 429（限流） | 同上（AI_RETRIES 不重试 429，正好立刻切本地） |
+    | 云端超时 | 同上，但这一句要等满 AI_TIMEOUT 才切过去 |
+    | 本地也没起 | FallbackClient 抛 AIError → 上层 fail-open，HTTP 仍 200 |
+    | 视觉且 AI_VISION_FALLBACK=0 | 不回落，直接 ok:false，前端手填 |
+
+B3.5 改动规则续编号（21~25）
+
+    21. 任何人不许在业务函数里再写一遍 provider 回落，只认 ai.make_client 那一层。
+    22. 切模式的入口只许在 main.py 的 PUT /api/ai/mode；chat_stream.py 不许再开一个。
+    23. 新增 js 不许用 export / import（index.html 不是 module）。
+    24. 提交前必须清零骨架残留，并跑过下面三条（缺一条打回）：
+            python -m py_compile backend/*.py
+            node --check frontend/finora-ai/assets/js/chat_stream.js
+            node --check frontend/finora-ai/assets/js/ai-mode.js
+        Select-String -Path backend/*.py -Pattern 'NotImplementedError' 必须无输出。
+    25. 改 ai.py 的 make_client / OpenAICompatClient 必须报组长：它们被 4 处共用。
+
+B3.6 合并顺序（有硬依赖，不能乱序）
+
+    PR-0 → PR-1 → PR-2 → PR-3 → PR-4 → PR-5 → PR-6
+
+    PR-0  组长        contract.py + .gitignore + .env.example + 4 个骨架文件（只有签名）
+    PR-1  AI 负责人   ai.py：AIConfig 新字段 + set_mode / effective_state / FallbackClient
+                      + chat_reply / chat_reply_stream（PR-3 的 chat_stream.py 依赖它们）
+                      + 提示词两条反例（见 B-1）
+    PR-2  C           chat_store.py 填 8 个函数
+    PR-3  组长        chat_stream.py + main.py 的 8 个路由 + startup 钩子
+    PR-4  A           两个 js 填实现 + index.html / app.js / app.css
+    PR-5  A + 组长    会话历史联调
+    PR-6  AI 负责人   AI_MODE 双模型切换
+
+    PR-1、PR-2 必须先于 PR-3：PR-3 一旦写 from backend import chat_store, chat_stream，
+    而 chat_store.py 里还是 NotImplementedError，/api/chat/stream 一调就 500。
+    PR-0 落地时这两个模块无人 import，对现有 15 个路由零影响 —— 这是骨架能直接
+    放进 backend/ 的前提，任何人不许提前 import。
+
+B3.7 实现注意事项（都是实测出来的坑，写错必挂）
+
+    1. init_sessions() 没有调用点：main.py 目前没有任何 lifespan / on_event。
+       PR-3 必须在 app = FastAPI(...) 之后补：
+
+           @app.on_event("startup")
+           def _startup() -> None:
+               chat_store.init_sessions()
+
+       漏了就是第一次 POST /api/chat/stream 报 no such table: sessions。
+
+    2. Docker 里本地兜底必挂：AI_LOCAL_BASE_URL=http://127.0.0.1:11434 在容器里
+       指向容器自己，不是宿主机上的 Ollama。用 Docker 演示要写
+       host.docker.internal:11434（Linux 还要 --add-host=host.docker.internal:host-gateway）。
+
+    3. 模式切换是进程内全局态（_MODE_OVERRIDE）：uvicorn 必须 --workers 1。
+       多 worker 时点「本地」只切到 1/N 个进程，现象是「有时本地有时云端」。
+       Dockerfile 现在是默认单 worker，谁要加 --workers 必须先改本条。
+
+    4. index.html 插入位置：现有 <script defer> 之后、</body> 之前，
+       依次追加 chat_stream.js、ai-mode.js（两个都要 defer）。
+       页面已有 id="toast" 就直接复用，不许再造第二个提示组件。
+
+    5. chat_store.py 只能用 sqlite3 标准库，不许引入 ORM、不许新增 requirements。
+
 """
