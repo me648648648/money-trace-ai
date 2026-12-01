@@ -196,13 +196,23 @@ def api_parse(payload: dict) -> dict:
 
 MAX_RECEIPT_BYTES = 5 * 1024 * 1024  # 小票图片上限 5MB
 
+# 契约 v6：小票错误码三档。这些是「请求/内容」问题 → 400；
+# 其余 AIError（未开启、未配置、超时、401/403/429、非 JSON）→ 503。
+_RECEIPT_400_HINTS = (
+    "图片内容为空",
+    "不能超过 5MB",
+    "不是 PNG / JPEG / WebP",
+    "没有识别到小票内容",
+)
+
 
 @app.post("/api/receipt")
 def api_receipt(file: UploadFile = File(...)) -> dict:
     """小票识别。收图片，交给 ai.ocr_receipt。
 
-    一期只返回一笔，形状与 /api/parse 相同；失败统一 500（契约第 12 条：
-    AI 未开启也是 500，不是 501）。
+    一期只返回一笔，形状与 /api/parse 相同。
+    错误码按契约 v6：400 = 请求/内容不合法；503 = 识别服务不可用；
+    500 只留给未预期异常。
     """
     if not (file.content_type or "").startswith("image/"):
         raise HTTPException(status_code=400, detail="只接受图片文件")
@@ -214,7 +224,10 @@ def api_receipt(file: UploadFile = File(...)) -> dict:
     try:
         return ocr_receipt(data, mime=file.content_type or "")
     except AIError as exc:
-        raise HTTPException(status_code=500, detail=f"小票识别失败：{exc}")
+        message = str(exc)
+        if any(hint in message for hint in _RECEIPT_400_HINTS):
+            raise HTTPException(status_code=400, detail=f"小票识别失败：{message}")
+        raise HTTPException(status_code=503, detail=f"识别服务不可用：{message}")
 
 
 @app.get("/api/transactions")
