@@ -87,6 +87,26 @@ class ParseTextCases(unittest.TestCase):
         self.assertEqual(r["amount"], 800000, r)
         self.assertTrue(r["understood"]["type"], r)
 
+    def test_case_17_lunch_word(self):
+        r = parse_text("午饭 25", today=TODAY)
+        self.assertEqual(r["category"], "餐饮", r)
+        self.assertEqual(r["amount"], 2500, r)
+
+    def test_case_18_breakfast_word(self):
+        r = parse_text("早饭 8", today=TODAY)
+        self.assertEqual(r["category"], "餐饮", r)
+        self.assertEqual(r["amount"], 800, r)
+
+    def test_case_19_noon_meal_word(self):
+        r = parse_text("中饭 30", today=TODAY)
+        self.assertEqual(r["category"], "餐饮", r)
+        self.assertEqual(r["amount"], 3000, r)
+
+    def test_case_20_dinner_word(self):
+        r = parse_text("晚饭 45", today=TODAY)
+        self.assertEqual(r["category"], "餐饮", r)
+        self.assertEqual(r["amount"], 4500, r)
+
     def test_shape_required_keys(self):
         r = parse_text("午饭 25", today=TODAY)
         for key in ("day", "amount", "type", "category", "merchant"):
