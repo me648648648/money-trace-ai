@@ -102,6 +102,11 @@ class ParseTextCases(unittest.TestCase):
         self.assertEqual(r["category"], "餐饮", r)
         self.assertEqual(r["amount"], 3000, r)
 
+    def test_case_20_dinner_word(self):
+        r = parse_text("晚饭 45", today=TODAY)
+        self.assertEqual(r["category"], "餐饮", r)
+        self.assertEqual(r["amount"], 4500, r)
+
     def test_shape_required_keys(self):
         r = parse_text("午饭 25", today=TODAY)
         for key in ("day", "amount", "type", "category", "merchant"):
