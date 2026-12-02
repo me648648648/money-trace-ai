@@ -298,3 +298,28 @@ def list_budgets(month) -> list[dict]:
             (month,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def export_rows(month=None) -> list[dict]:
+    """导出用的全量流水，不分页（契约 v5 第 14 条）。
+
+    每项固定 7 键：id, day, amount, type, category, merchant, note；
+    month 为空 = 全部；排序 day ASC, id ASC。
+    month 的合法性（YYYY-MM）由 main.py 的 _require_month 校验成 400，
+    这里只按前缀过滤，不自己抛 HTTPException。
+    """
+    params = []
+    where_clause = ""
+    if month:
+        where_clause = "WHERE day LIKE ?"
+        params.append(f"{month}-%")
+
+    sql = f"""
+        SELECT id, day, amount, type, category, merchant, note
+        FROM transactions
+        {where_clause}
+        ORDER BY day ASC, id ASC
+    """
+    with _conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
