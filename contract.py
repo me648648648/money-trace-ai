@@ -763,7 +763,7 @@ v2–v5 的 14 条全部保留，形状不变。以下 6 条全部新增。
               "messages": [{"role": "user|assistant", "text": str,
                             "kind": "chat|query|draft", "payload": {...}|null,
                             "at": "YYYY-MM-DD HH:MM:SS"}]}
-    payload 存的是当时那一轮的结构（query 的 data / draft 的 items），
+    payload 存的是当时那一轮的结构（query 的 {understood, data} / draft 的 items），
     回放时直接复原卡片，不重跑模型、不重查库。
     id 格式非法 → 400；不存在 → 404 + {"detail": "没有 id=xxx 的会话"}。
 
