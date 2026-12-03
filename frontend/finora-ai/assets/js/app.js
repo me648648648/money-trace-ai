@@ -572,7 +572,8 @@ async function loadSessions(quiet=false){
   state.sessions.items=items;state.sessions.status='ready';state.sessions.notice='';
  }catch(error){
   if(token!==sessionToken)return;
-  state.sessions.items=[];state.sessions.status='unavailable';state.sessions.notice=sessionProblem(error);
+  state.sessions.status=state.sessions.items.length?'ready':'unavailable';
+  state.sessions.notice=sessionProblem(error);
  }
  if(state.page==='assistant'&&!state.thinking&&(!quiet||state.sessions.open))render();
 }
@@ -637,12 +638,13 @@ async function restoreSessions(){
 function sessionRow(item){
  const active=item.id===state.chatSessionId;
  const busy=state.sessions.busy===item.id;
+ const deleteLocked=active&&state.thinking;
  return `<li class="session-row${active?' active':''}"${busy?' aria-busy="true"':''}>
   <button type="button" class="session-pick" data-action="session-open" data-id="${escape(item.id)}"${active?' aria-current="true"':''}${busy?' disabled':''}>
    <span class="session-name">${escape(item.title)}</span>
    <span class="session-meta micro">${busy?'正在打开…':escape(sessionClock(item.updated_at))+(item.turns?` · ${item.turns} 轮`:'')}</span>
   </button>
-  <button type="button" class="session-drop" data-action="session-drop" data-id="${escape(item.id)}" aria-label="删除会话「${escape(item.title)}」">${icon('trash',15)}</button>
+  <button type="button" class="session-drop" data-action="session-drop" data-id="${escape(item.id)}" aria-label="删除会话「${escape(item.title)}」"${deleteLocked?' disabled title="回答生成中，暂不能删除"':''}>${icon('trash',15)}</button>
  </li>`;
 }
 function sessionBody(){
@@ -1138,10 +1140,14 @@ const actions={
   document.querySelector('#chat-form input[name="question"]')?.focus({preventScroll:true});
  },
  'session-toggle':()=>{
-  state.sessions.open=!state.sessions.open;
+  const opening=!state.sessions.open;
+  state.sessions.open=opening;
+  if(opening&&state.sessions.status!=='ready'){
+   state.sessions.status='loading';
+   state.sessions.notice='';
+  }
   render();
-  if(!state.sessions.open)return;
-  if(state.sessions.status!=='ready')loadSessions();
+  if(opening&&state.sessions.status==='loading')loadSessions();
   document.querySelector('.session-drawer .iconbtn')?.focus({preventScroll:true});
  },
  'session-close':()=>{state.sessions.open=false;render();},
@@ -1181,6 +1187,11 @@ const actions={
   if(!client||!id||el.disabled)return;
   el.disabled=true;
   try{
+   if(activeAssistantStream&&state.chatSessionId===id){
+    activeAssistantStream.controller.abort();
+    activeAssistantStream=null;
+    state.thinking=false;
+   }
    await client.remove(id);
    if(state.chatSessionId===id){state.chatSessionId=null;state.messages=[];state.thinking=false;}
    if(dialog.open)dialog.close();
@@ -1752,7 +1763,8 @@ const syncThinkingIcons = (() => {
 
 syncThinkingIcons(document.querySelector('#brand'));
 if(Object.hasOwn(navItems,location.hash.slice(1)))state.page=location.hash.slice(1);
-boot();
+if(document.readyState==='complete')boot();
+else document.addEventListener('DOMContentLoaded',boot,{once:true});
 
 (() => {
  const cursor = document.getElementById('finora-pointer');
