@@ -18,8 +18,10 @@ COPY contract.py ./
 
 # 示例账单与导入脚本随镜像分发：评审可以直接在容器里灌演示数据
 #   docker run --rm -v "$(pwd)/data:/app/data" money-trace-ai python tools/seed_demo.py
+# 注意放在 /app/sample 而不是 /app/data/sample：/app/data 会被宿主机卷覆盖，
+# 放进卷里的文件在容器启动后是看不见的。
 COPY tools ./tools
-COPY data/sample ./data/sample
+COPY data/sample ./sample
 
 # SQLite 数据放在挂载卷里，容器删了数据还在
 RUN mkdir -p /app/data/backup
