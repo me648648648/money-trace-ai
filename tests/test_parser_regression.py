@@ -50,6 +50,15 @@ class ParseTextCases(unittest.TestCase):
         r = parse_text("二十块买菜", today=TODAY)
         self.assertEqual(r["amount"], 2000, r)
 
+        # 口语里经常不带「块/元」：午饭二十五、打车十二。
+        r = parse_text("午饭二十五，打车十二", today=TODAY)
+        self.assertEqual(r["amount"], 2500, r)
+        self.assertTrue(r["understood"]["amount"], r)
+        # 量词/日期后面的中文数字不是钱
+        self.assertIsNone(parse_text("三十个苹果", today=TODAY)["amount"])
+        self.assertIsNone(parse_text("十二月份房租", today=TODAY)["amount"])
+        self.assertIsNone(parse_text("二十分钟地铁", today=TODAY)["amount"])
+
     def test_case_10_yesterday_and_understood_flags(self):
         r = parse_text("昨天打车 23 块", today=TODAY)
         self.assertEqual(r["day"], "2026-11-16", r)
