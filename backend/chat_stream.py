@@ -403,7 +403,7 @@ def _query_events(question: str, month: str):
         text = ("模型这次没给出可用答案，下面是规则算出的数字。" if _ai_ready()
                 else "AI 没参与这一轮，下面是规则算出的答案。")
         yield _frame(EVT_NOTICE, {"code": NOTICE_DEGRADED, "text": text})
-    return "query", result, final_answer, data
+    return "query", result, final_answer, {"understood": result["understood"], "data": data}
 
 
 def _draft_events(question: str):
