@@ -16,6 +16,11 @@ COPY backend ./backend
 COPY frontend ./frontend
 COPY contract.py ./
 
+# 示例账单与导入脚本随镜像分发：评审可以直接在容器里灌演示数据
+#   docker run --rm -v "$(pwd)/data:/app/data" money-trace-ai python tools/seed_demo.py
+COPY tools ./tools
+COPY data/sample ./data/sample
+
 # SQLite 数据放在挂载卷里，容器删了数据还在
 RUN mkdir -p /app/data/backup
 VOLUME ["/app/data"]
