@@ -1,52 +1,86 @@
-# Finora AI
+# Finora AI 前端
 
-Finora AI 是一个中文个人记账与消费分析原型。它自带示例账本，支持一句话生成记账草稿、查找流水、对比预算，以及切换柱形图和折线图查看近六个月支出。
+Money Trace AI 的网页前端。原生 HTML/CSS/JS，没有框架、没有构建步骤，
+由后端 FastAPI 同源托管。
 
 ## 快速开始
 
-- 双击 [Finora-AI-Preview.html](Finora-AI-Preview.html) 即可打开单文件交互演示。样式、交互代码和图片已经内嵌。
-- 开发时以 [index.html](index.html) 和 `assets/` 为准。从 Money Trace AI 仓库根目录启动 `python -m http.server 8000 --bind 127.0.0.1` 后，访问 <http://127.0.0.1:8000/frontend/finora-ai/>。
-- 如果已启动 Money Trace AI 的 FastAPI 服务，可以打开该服务下的 `/static/finora-ai/index.html`。Finora 演示使用示例账本和浏览器本地数据。
+在仓库根目录启动后端：
 
-在首页输入「晚饭 28，地铁 4」并发送，即可核对两笔草稿。也可以提问「这月餐饮花了多少？」。示例账本以 **2026 年 11 月 13 日**为演示日期。
+```bash
+uvicorn backend.main:app --port 8000
+```
 
-## 功能
+然后打开 <http://localhost:8000>。`backend/main.py` 把本目录的
+`index.html` 挂在 `/`，把 `assets/` 挂在 `/assets`，所以页面里的
+`./assets/...` 相对路径可以直接用，也不需要配 CORS。
+
+改完前端文件刷新页面即可；CSP 是 `script-src 'self'`，内联脚本会被浏览器拦掉，
+新脚本必须放 `assets/js/` 并用 `<script src>` 引入。
+
+## 数据从哪来
+
+所有读写都走同源 `/api/*`，后端 SQLite 是唯一真相。页面不使用
+`localStorage` / `sessionStorage`，刷新不会丢账本；对话记录在后端
+`data/sessions.db`，刷新后用 `GET /api/sessions` 恢复最近一条会话，
+再用 `GET /api/sessions/{id}` 回放。
+
+金额一律以整数分传输，页面只做除以 100 的显示换算，不重新计算合计或百分比。
+
+## 页面
 
 | 页面 | 可以做什么 |
 | --- | --- |
-| 总览 | 查看本月收支和预算，输入文字生成记账草稿，查看支出趋势 |
-| 流水 | 按日期浏览，搜索和筛选记录，编辑或删除单笔流水 |
-| 分析 | 查看消费构成、分类排行和预算对比，切换柱形图与折线图 |
-| AI 查账 | 在浏览器内按月份、分类和近 30 天规则查询示例或本地账本 |
+| 总览 | 本月收支与预算进度，输入一句话生成记账草稿，查看支出趋势 |
+| 流水 | 按日期浏览、搜索筛选、删除单笔流水，导出 CSV |
+| 分析 | 消费构成、分类排行、预算对比，柱形图与折线图切换 |
+| 查账 | 流式对话式查账，会话历史最多显示 8 条，删除需二次确认 |
 | 预算 | 为月度总支出和各分类设置限额，查看使用进度 |
+| 设置 | 切换 AI 模式（auto / cloud / local / stub / off），查看健康状态 |
+
+小票录入会调用 `POST /api/receipt`，前端限制 5 MB，接受 PNG / JPEG / WebP。
+识别结果只是草稿，商户、金额、日期都需要人工核对后再保存。
 
 ## 文件结构
 
 ```text
-.
-├── index.html           # 应用入口与页面骨架
-├── Finora-AI-Preview.html # 含样式、脚本和图片的单文件预览
+frontend/finora-ai/
+├── index.html                  # 应用入口与页面骨架
 ├── assets/
-│   ├── css/app.css      # 布局、主题和动画样式
-│   ├── js/app.js        # 账本、查询、图表和交互逻辑
-│   └── images/          # 背景、贴纸图集和吉祥物
-├── ASSETS.md            # 图片来源与公开分发核对
-├── SECURITY.md         # 数据边界与问题报告
-└── LICENSE             # 代码采用 MIT 许可证
+│   ├── css/app.css             # 布局、主题与动画
+│   ├── js/app.js               # 账本、预算、图表与通用交互
+│   ├── js/chat_stream.js       # SSE 查账与消息渲染
+│   ├── js/ai-mode.js           # AI 模式徽标与设置
+│   ├── js/sessions.js          # 会话历史抽屉与回放
+│   └── images/                 # 背景、贴纸与吉祥物
+├── Finora-AI-Preview.html      # 早期离线单文件演示（见下）
+├── ASSETS.md                   # 图片来源与分发说明
+├── SECURITY.md                 # 数据边界与问题报告
+└── LICENSE                     # MIT
 ```
 
-## 数据与隐私
-
-账本修改保存在当前浏览器的 `localStorage` 中。小票照片只用浏览器的临时图片链接预览，关闭录入窗口后释放该链接。真实图片需要对照填写，示例小票提供模拟预填。账本查询采用本地规则。清除站点数据、换浏览器或更换访问地址会影响读取原账本。
-
-原型以演示账本为主要用途。涉及真实收支和票据信息前，请先评估本地存储、访问权限和备份要求。详见 [SECURITY.md](SECURITY.md)。
+`Finora-AI-Preview.html` 是早期没有后端时的离线演示，内置示例账本、
+使用 `localStorage`，与当前实现无关。不要用它录真实数据，也不要拿它判断
+线上行为；当前前端以 `index.html` + `assets/` 为准。
 
 ## 检查与发布
 
-修改后可运行 `node --check assets/js/app.js` 检查脚本语法。在浏览器中试用一次新增、筛选、预算设置、图表切换和图片预览，再查看开发者工具是否有资源加载或脚本错误。
+改完 JS 先做语法检查：
 
-提交 PR 时，写清改动动机、手动验证步骤和受影响的页面。界面改动附一张使用示例账本的截图。
+```bash
+node --check assets/js/app.js
+node --check assets/js/chat_stream.js
+node --check assets/js/ai-mode.js
+node --check assets/js/sessions.js
+```
+
+然后在浏览器里实际走一遍受影响的页面，打开开发者工具确认 Network 里
+`/api/*` 都是预期状态码、Console 没有报错。
+
+提交 PR 时写清改动动机、手动验证步骤和受影响的页面；界面改动附截图，
+PR 描述首行写「已 merge main，当前 HEAD = xxxx」。
 
 ## 授权
 
-前端代码和项目文档按仓库中的 [MIT 许可证](LICENSE) 分发。第三方标识和图片的再使用或分发条件见 [素材说明](ASSETS.md)。
+前端代码和项目文档按仓库中的 [MIT 许可证](LICENSE) 分发。
+第三方标识和图片的再使用或分发条件见 [素材说明](ASSETS.md)。
