@@ -78,6 +78,13 @@ _CHINESE_UNIT_RE = re.compile(r"([零〇一二两三四五六七八九十百千�
 _ARABIC_UNIT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:块|元)")
 _ARABIC_RE = re.compile(r"\d+(?:\.\d+)?")
 
+# 无单位的中文数字：「午饭二十五」「打车十二」这种说法口语里很常见。
+# 只收 2 个字以上、且必须含十/百/千/万——「一」「两」单独出现多半是
+# 「一个」「两杯」这种量词，收进来会把「买了一杯奶茶」算成 1 元。
+_CHINESE_NUM_RE = re.compile(r"[零〇一二两三四五六七八九十百千万]{2,}")
+# 数字后面跟这些字说明它不是钱，是数量或日期（三十个、十二月、十五号、二十分钟）。
+_CN_MEASURE_CHARS = set("个次杯份人天年月日号点分斤克两碗瓶件张只台双套位条根包袋盒箱")
+
 _KEYWORDS = {kw for keywords in CATEGORIES.values() for kw in keywords}
 
 
@@ -167,6 +174,29 @@ def _find_range(text, today):
     return start, end
 
 
+def _chinese_amount_without_unit(text):
+    """无「块/元」的中文数字 → 整数分；认不出返回 None。
+
+    顺序上排在所有带单位规则之后、纯阿拉伯数字之前，只做兜底：
+    句子里有「25 元」就轮不到这里。
+    """
+    for m in _CHINESE_NUM_RE.finditer(text):
+        run = m.group(0)
+        # 必须含十/百/千/万，挡掉「一个」「两杯」这类量词开头的假阳性
+        if not any(ch in "十百千万" for ch in run):
+            continue
+        # 后面跟着量词或日期字 → 不是钱
+        nxt = text[m.end()] if m.end() < len(text) else ""
+        if nxt in _CN_MEASURE_CHARS:
+            continue
+        value = cn_to_int(run)
+        # 上限护栏：「千万不要」的「千万」会算成 1000 万元，记账里不可能有这么大
+        # 的无单位金额；带单位的「一千万」仍走 _CHINESE_UNIT_RE，不受影响。
+        if value is not None and 0 < value <= 1_000_000:
+            return value * 100
+    return None
+
+
 def _extract_amount(text):
     """返回整数分；认不出来返回 None。日期片段必须由调用方先抠掉。"""
     m = _JIAO_RE.search(text)
@@ -189,7 +219,8 @@ def _extract_amount(text):
     m = _ARABIC_RE.search(text)
     if m:
         return _arabic_to_fen(m.group(0))
-    return None
+
+    return _chinese_amount_without_unit(text)
 
 
 def _classify(text):
