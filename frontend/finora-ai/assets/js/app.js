@@ -57,7 +57,9 @@ function validBudget(item){
  return !!item&&validLedgerDate(item.month+'-01')&&Number.isSafeInteger(item.amount)&&item.amount>=0&&item.amount<=999999999
   &&(item.category==='all'||Object.hasOwn(categories,item.category));
 }
-const state={page:'home',month:thisMonth(),ledger:{transactions:[],budgets:[]},budgetStats:{},meta:null,ready:false,loadError:'',filters:{category:'all',type:'all',query:''},messages:[],thinking:false,justSaved:null,chatSessionId:null,homeChat:{text:'',mode:'input'}};
+const state={page:'home',month:thisMonth(),ledger:{transactions:[],budgets:[]},budgetStats:{},meta:null,ready:false,loadError:'',filters:{category:'all',type:'all',query:''},messages:[],thinking:false,justSaved:null,chatSessionId:null,homeChat:{text:'',mode:'input'},
+/* 会话历史：status = idle | loading | ready | unavailable；open/all 控制左侧抽屉 */
+sessions:{items:[],status:'idle',open:false,all:false,busy:'',notice:''}};
 const monthVersions=new Map();
 const loadedMonths=new Set();
 let monthRequest=0;
@@ -140,6 +142,8 @@ async function boot(){
   state.ready=true;
  }catch(error){state.loadError=error.message;notify(error.message);}
  render();
+ /* 会话历史是可选能力：账本先渲染完，再异步补历史；失败只降级提示，不拖累主流程 */
+ if(state.ready)restoreSessions();
 }
 async function refreshAfterWrite(months,message){
  try{
@@ -257,6 +261,8 @@ function navigate(page){
   state.thinking=false;
  }
  state.page=page;
+ /* 抽屉只在查账页有意义，切页必须收起，否则回到查账页会突然弹开 */
+ if(page!=='assistant'){state.sessions.open=false;state.sessions.busy='';}
  if(location.hash!=='#'+page)history.replaceState(null,'','#'+page);
  render(true);window.scrollTo(0,0);
 }
@@ -534,12 +540,150 @@ const quickQuestions=['所选月份哪类支出最高？','所选月份哪些消
 function thinkingIcon(busy){
  return `<span class="thinking-mark" aria-hidden="true"${busy?' data-thinking':''}><canvas></canvas></span>`;
 }
+/* ===== 会话历史（A-1）：左侧抽屉 + 刷新恢复 + 删除二次确认 =====
+   依据 contract.py「v5 九」第 16~19 条。三条纪律：
+     1. 会话只从 /api/sessions 来，前端不造 id、不存本地；
+     2. 接口 500（chat_store.py 未交付）走整块降级，不白屏、不挡记账；
+     3. 回放优先复原卡片，payload 形状不对就退回纯文字，绝不抛错。 */
+const SESSION_VISIBLE=8;
+function sessionClient(){return window.FinoraSessions||null;}
+function sessionClock(value){
+ if(typeof value!=='string'||value.length<16)return '';
+ const date=new Date(value.replace(' ','T'));
+ if(!Number.isFinite(date.getTime()))return value.slice(5,16);
+ const now=new Date();
+ if(date.toDateString()===now.toDateString())return '今天 '+String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0');
+ return (date.getMonth()+1)+' 月 '+date.getDate()+' 日';
+}
+function sessionProblem(error){
+ if(error&&error.unavailable)return '会话接口不可用，历史记录暂时读不到。';
+ const detail=error&&typeof error.message==='string'?error.message:'';
+ return '会话读取失败：'+(detail||'未知原因');
+}
+let sessionToken=0;
+async function loadSessions(quiet=false){
+ const client=sessionClient();
+ if(!client){state.sessions.status='unavailable';state.sessions.notice='会话接口不可用：sessions.js 没有加载。';return;}
+ const token=++sessionToken;
+ if(!state.sessions.items.length)state.sessions.status='loading';
+ try{
+  const items=await client.list(50);
+  if(token!==sessionToken)return;
+  state.sessions.items=items;state.sessions.status='ready';state.sessions.notice='';
+ }catch(error){
+  if(token!==sessionToken)return;
+  state.sessions.status=state.sessions.items.length?'ready':'unavailable';
+  state.sessions.notice=sessionProblem(error);
+ }
+ if(state.page==='assistant'&&!state.thinking&&(!quiet||state.sessions.open))render();
+}
+function replayResult(message){
+ const payload=message.payload;
+ const text=typeof message.text==='string'?message.text:'';
+ if(message.kind==='draft'){
+  const items=Array.isArray(payload)?payload:(payload&&Array.isArray(payload.items)?payload.items:null);
+  if(items&&items.length){
+   try{
+    const drafts=items.map(item=>parseShapeToDraft(item,'历史草稿'));
+    return {kind:'draft',answer:text||`已生成 ${drafts.length} 笔草稿。`,drafts,replay:true};
+   }catch(_){/* 旧结构回落文字 */}
+  }
+  return {kind:'chat',answer:text};
+ }
+ if(message.kind==='query'){
+  const scope=payload&&typeof payload==='object'&&!Array.isArray(payload)?payload:{};
+  const data=scope.data&&typeof scope.data==='object'?scope.data:scope;
+  const understood=scope.understood;
+  try{
+   return {...validateQueryResult({answer:text,understood,data}),kind:'query',replay:true};
+  }catch(_){/* 旧结构只留文字，不猜数字 */}
+  return {kind:'chat',answer:text};
+ }
+ return {kind:'chat',answer:text};
+}
+function replayEntries(detail){
+ const entries=[];
+ let question=null;
+ for(const message of Array.isArray(detail.messages)?detail.messages:[]){
+  if(message.role==='user'){
+   question={question:typeof message.text==='string'?message.text:'',month:state.month,result:null};
+   continue;
+  }
+  if(!question)continue;
+  question.result=replayResult(message);
+  entries.push(question);question=null;
+ }
+ return entries;
+}
+function applySession(detail){
+ state.chatSessionId=detail.id;
+ state.messages=replayEntries(detail);
+}
+async function restoreSessions(){
+ const client=sessionClient();
+ if(!client){state.sessions.status='unavailable';return;}
+ if(state.sessions.status==='idle'||state.sessions.status==='unavailable')await loadSessions();
+ if(state.sessions.status!=='ready'||state.chatSessionId)return;
+ const latest=state.sessions.items[0];
+ if(!latest)return;
+ try{
+  const detail=await client.detail(latest.id);
+  applySession(detail);
+  if(state.page==='assistant')render();
+ }catch(error){
+  state.sessions.notice=error&&error.unavailable?'最近一条会话读不出来，可在历史里重新选择。':sessionProblem(error);
+  if(state.page==='assistant')render();
+ }
+}
+function sessionRow(item){
+ const active=item.id===state.chatSessionId;
+ const busy=state.sessions.busy===item.id;
+ const deleteLocked=active&&state.thinking;
+ return `<li class="session-row${active?' active':''}"${busy?' aria-busy="true"':''}>
+  <button type="button" class="session-pick" data-action="session-open" data-id="${escape(item.id)}"${active?' aria-current="true"':''}${busy?' disabled':''}>
+   <span class="session-name">${escape(item.title)}</span>
+   <span class="session-meta micro">${busy?'正在打开…':escape(sessionClock(item.updated_at))+(item.turns?` · ${item.turns} 轮`:'')}</span>
+  </button>
+  <button type="button" class="session-drop" data-action="session-drop" data-id="${escape(item.id)}" aria-label="删除会话「${escape(item.title)}」"${deleteLocked?' disabled title="回答生成中，暂不能删除"':''}>${icon('trash',15)}</button>
+ </li>`;
+}
+function sessionBody(){
+ const drawer=state.sessions;
+ if(drawer.status==='unavailable')return `<div class="session-empty"><p>${escape(drawer.notice||'会话接口不可用，历史记录暂时读不到。')}</p><p class="micro">账本不受影响，记一笔和查账照常可用。</p>${button('session-retry','重试','next','secondary')}</div>`;
+ if(drawer.status==='loading')return '<div class="session-empty"><p class="micro">正在读取历史会话…</p></div>';
+ if(!drawer.items.length)return '<div class="session-empty"><p class="micro">还没有历史会话。聊过一轮之后会出现在这里。</p></div>';
+ const shown=drawer.all?drawer.items:drawer.items.slice(0,SESSION_VISIBLE);
+ const rest=drawer.items.length-shown.length;
+ return `<ul class="session-list">${shown.map(sessionRow).join('')}</ul>
+ ${rest>0?`<div class="session-more">${button('session-all',`查看全部 ${drawer.items.length} 条`,'list','plain')}</div>`:''}
+ ${drawer.all&&drawer.items.length>SESSION_VISIBLE?`<div class="session-more">${button('session-less','收起','right','plain')}</div>`:''}`;
+}
+function sessionDrawer(){
+ const drawer=state.sessions;
+ if(!drawer.open)return '';
+ return `<div class="session-scrim" data-session-scrim aria-hidden="true"></div>
+ <aside class="session-drawer" role="dialog" aria-modal="true" aria-label="历史会话" tabindex="-1">
+  <div class="session-head"><div><h2>历史会话</h2><p class="micro">刷新页面会自动恢复最近一条</p></div>
+  <button type="button" class="iconbtn" data-action="session-close" aria-label="关闭历史会话">${icon('close',18)}</button></div>
+  ${drawer.notice&&drawer.status==='ready'?`<p class="session-warn micro">${escape(drawer.notice)}</p>`:''}
+  ${sessionBody()}
+  <p class="session-foot micro">只存在本机 sessions.db，不进账本导出。</p>
+ </aside>`;
+}
+function sessionDeletePrompt(id){
+ const item=state.sessions.items.find(row=>row.id===id);
+ if(!item)return;
+ showDialog('删除这个会话？',`<p class="form-message">「${escape(item.title)}」的聊天记录会被删除，账本流水和预算不受影响。</p>
+ <p class="micro">删除后无法恢复。</p>
+ <div class="form-actions">${button('close-dialog','取消','close','plain')}${button('session-drop-confirm','确认删除','trash','primary',`data-id="${escape(id)}"`)}</div>`);
+}
 function assistantPage(){
  const messages=state.messages.map((entry,index)=>`<div class="message-turn"><div class="message-question">${escape(entry.question)}</div>${answerCard(entry,'answer-'+index)}</div>`).join('');
  return `<div class="card ai-grid"><section class="ai-chat" aria-label="查账对话">
   <div class="ai-chat-head">
    <div><h2>AI 查账</h2><p class="micro">流式回答，模型可随时切换</p></div>
    <div class="ai-chat-controls">
+    ${button('session-toggle','历史','list','plain')}
     ${button('new-chat','新对话','add','plain')}
     <div data-ai-mode-root id="assistant-ai-mode"></div>
    </div>
@@ -551,7 +695,7 @@ function assistantPage(){
  ${trendCard()}
  <section class="ai-context">${panelHeading('查询范围',monthLabel(state.month))}
  <p class="micro">查账结果会显示系统理解的日期范围。预算按自然月查询。</p></section>
- </aside></div>`;
+ </aside></div>${sessionDrawer()}`;
 }
 function answerCard(entry,amountKey='home-answer-'+entry.question){
  const data=entry.result;
@@ -684,11 +828,19 @@ function streamCard(entry){
  const node=Array.from(document.querySelectorAll('[data-stream-key]')).find(item=>item.dataset.streamKey===key);
  if(node)node.outerHTML=answerCard(entry,key);
 }
+/* #27 修复：后端在降级时会把同一句话既放进 notice(degraded).text，
+   又放进 done.result.answer（chat_stream.py 的 NOTICE_DEGRADED 分支）。
+   两处都渲染就会一句显示两遍。文本去标点归一化后一致就丢掉 notice。 */
+function plainText(value){return String(value==null?'':value).replace(/[\s\u3000，。、；：！？,.;:!?~…·—「」“”"'（）()]/g,'');}
+function dedupeNotice(notice,answer){
+ if(!notice)return '';
+ return plainText(notice)===plainText(answer)?'':notice;
+}
 function finishInterruptedStream(entry,fallbackText){
  if(!entry||!entry.result||entry.result.kind!=='streaming')return;
  const text=entry.result.answer||'';
- entry.streamNotice=entry.result.notice?.text||fallbackText;
- entry.result=text?{kind:'chat',answer:text}:{kind:'failed',text:entry.streamNotice};
+ entry.streamNotice=dedupeNotice(entry.result.notice?.text||fallbackText,text);
+ entry.result=text?{kind:'chat',answer:text}:{kind:'failed',text:entry.streamNotice||fallbackText};
 }
 function finishCompletedStream(entry,stream){
  const done=stream.done;
@@ -708,6 +860,7 @@ function finishCompletedStream(entry,stream){
  }else{
   throw new Error('流式 done.kind 与接口契约不符。');
  }
+ entry.streamNotice=dedupeNotice(entry.streamNotice,entry.result?.answer);
  return true;
 }
 async function streamAssistantAnswer(question,entry){
@@ -765,6 +918,8 @@ async function ask(question){
    answer?.setAttribute('tabindex','-1');answer?.focus({preventScroll:true});
    answer?.scrollIntoView({block:'nearest'});
   }
+  /* 一轮结束，会话的 title / turns / updated_at 都变了，静默刷新列表 */
+  if(state.ready&&state.chatSessionId)loadSessions(true);
  }
 }
 let editor=null, receiptUrl='', receiptFile=null, trigger=null;
@@ -909,7 +1064,7 @@ function refreshAnswers(){
  const entries=[...state.messages];
  if(state.homeChat.mode==='query')entries.push(state.homeChat);
  for(const entry of entries){
-  if(!entry.result||['failed','chat','draft'].includes(entry.result.kind))continue;
+  if(!entry.result||entry.result.replay||['failed','chat','draft'].includes(entry.result.kind))continue;
   if(isBudgetQuestion(entry.question)){
    const month=entry.result.month||resolveMonth(entry.question,entry.month);
    entry.result=queryBudget(entry.question,month);
@@ -978,8 +1133,75 @@ const actions={
  'draft-to-home':el=>{state.homeChat={text:'',mode:'input'};navigate('home');fillHomeChat(el.dataset.question||'');},
  'new-chat':()=>{
   if(activeAssistantStream)activeAssistantStream.controller.abort();
-  activeAssistantStream=null;state.chatSessionId=null;state.messages=[];state.thinking=false;render();
+  activeAssistantStream=null;state.chatSessionId=null;state.messages=[];state.thinking=false;
+  /* 新会话不预建空壳：第一句话发出去时由后端 session 事件下发 id，列表里不留空的「新对话」 */
+  state.sessions.open=false;state.sessions.busy='';
+  render();
   document.querySelector('#chat-form input[name="question"]')?.focus({preventScroll:true});
+ },
+ 'session-toggle':()=>{
+  const opening=!state.sessions.open;
+  state.sessions.open=opening;
+  if(opening&&state.sessions.status!=='ready'){
+   state.sessions.status='loading';
+   state.sessions.notice='';
+  }
+  render();
+  if(opening&&state.sessions.status==='loading')loadSessions();
+  document.querySelector('.session-drawer .iconbtn')?.focus({preventScroll:true});
+ },
+ 'session-close':()=>{state.sessions.open=false;render();},
+ 'session-retry':()=>{state.sessions.notice='';loadSessions();},
+ 'session-all':()=>{state.sessions.all=true;render();},
+ 'session-less':()=>{state.sessions.all=false;render();},
+ 'session-open':async el=>{
+  const id=el?.dataset.id||'';
+  const client=sessionClient();
+  if(!client||!id||state.sessions.busy)return;
+  if(id===state.chatSessionId){state.sessions.open=false;render();return;}
+  if(activeAssistantStream){
+   const pending=activeAssistantStream.entry;
+   activeAssistantStream.controller.abort();
+   activeAssistantStream=null;
+   finishInterruptedStream(pending,'已切换会话，本轮连接已中断。');
+   state.thinking=false;
+  }
+  state.sessions.busy=id;render();
+  try{
+   const detail=await client.detail(id);
+   applySession(detail);
+   state.sessions.busy='';state.sessions.open=false;state.sessions.notice='';
+   render();
+   notify('已打开「'+detail.title+'」');
+  }catch(error){
+   state.sessions.busy='';
+   state.sessions.notice=sessionProblem(error);
+   render();
+   notify(state.sessions.notice);
+  }
+ },
+ 'session-drop':el=>sessionDeletePrompt(el?.dataset.id||''),
+ 'session-drop-confirm':async el=>{
+  const id=el?.dataset.id||'';
+  const client=sessionClient();
+  if(!client||!id||el.disabled)return;
+  el.disabled=true;
+  try{
+   if(activeAssistantStream&&state.chatSessionId===id){
+    activeAssistantStream.controller.abort();
+    activeAssistantStream=null;
+    state.thinking=false;
+   }
+   await client.remove(id);
+   if(state.chatSessionId===id){state.chatSessionId=null;state.messages=[];state.thinking=false;}
+   if(dialog.open)dialog.close();
+   await loadSessions(true);
+   render();
+   notify('会话已删除');
+  }catch(error){
+   el.disabled=false;
+   notify(sessionProblem(error));
+  }
  },
  'close-dialog':()=>dialog.close(),
  'open-budget':()=>navigate('budget'),
@@ -1010,6 +1232,15 @@ document.addEventListener('click',event=>{
  if(!state.ready&&el.dataset.action&&!['retry-load','settings','close-dialog'].includes(el.dataset.action))return;
  if(el.dataset.page)navigate(el.dataset.page);
  else actions[el.dataset.action]?.(el);
+});
+/* 抽屉遮罩不是 button，单独接一层，避免改动上面的委托选择器 */
+document.addEventListener('click',event=>{
+ if(event.target.closest('[data-session-scrim]'))actions['session-close']();
+});
+document.addEventListener('keydown',event=>{
+ if(event.key!=='Escape'||!state.sessions.open||dialog.open)return;
+ actions['session-close']();
+ document.querySelector('[data-action="session-toggle"]')?.focus({preventScroll:true});
 });
 document.addEventListener('change',event=>{
  const el=event.target;
@@ -1532,7 +1763,8 @@ const syncThinkingIcons = (() => {
 
 syncThinkingIcons(document.querySelector('#brand'));
 if(Object.hasOwn(navItems,location.hash.slice(1)))state.page=location.hash.slice(1);
-boot();
+if(document.readyState==='complete')boot();
+else document.addEventListener('DOMContentLoaded',boot,{once:true});
 
 (() => {
  const cursor = document.getElementById('finora-pointer');

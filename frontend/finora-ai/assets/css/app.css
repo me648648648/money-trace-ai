@@ -748,3 +748,62 @@ html[data-finora-pointer]:not(:has(#dialog[open])) .finora-pointer { display: bl
     box-shadow: inset 0 -1px 1px #bdc2a7;
     transform: translate(var(--glint-x), var(--glint-y));
   }
+
+/* ===== 会话历史左侧抽屉（A-1 追加区）=====
+   纪律：本节只在文件末尾追加，不动上方任何既有选择器；
+   全部走 :root 既有变量（--sheet / --line / --muted / --lavender-soft 等），不引入新配色。 */
+.session-scrim {
+  position: fixed; inset: 0; z-index: 40;
+  border: 0; padding: 0;
+  background: rgba(24, 24, 27, .38);
+  animation: session-fade 180ms ease both;
+}
+.session-drawer {
+  position: fixed; top: 0; left: 0; bottom: 0; z-index: 41;
+  width: min(320px, 86vw);
+  display: flex; flex-direction: column; gap: var(--s3);
+  padding: var(--s5) var(--s4);
+  background: var(--sheet);
+  border-right: 1px solid var(--line);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  box-shadow: 20px 0 48px rgba(32, 32, 34, .14);
+  overflow: hidden auto;
+  animation: session-slide 200ms cubic-bezier(.22, .7, .3, 1) both;
+}
+.session-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s3); }
+.session-head h2 { font-size: 16px; letter-spacing: -.02em; }
+.session-head .micro { margin-top: 3px; }
+.session-warn { color: var(--warning); background: var(--warning-bg); border-radius: var(--control); padding: var(--s2) var(--s3); }
+.session-list { display: grid; gap: 2px; list-style: none; margin: 0; padding: 0; }
+.session-row { display: flex; align-items: center; gap: var(--s1); border-radius: var(--control); }
+.session-row:hover { background: #f6f5f8; }
+.session-row.active { background: var(--lavender-soft); }
+.session-pick {
+  flex: 1 1 auto; min-width: 0; display: grid; gap: 2px;
+  padding: var(--s2) var(--s3); border: 0; border-radius: var(--control);
+  background: transparent; text-align: left;
+}
+.session-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600; color: var(--ink); }
+.session-row.active .session-name { color: #4b3c8f; }
+.session-meta { color: var(--muted); font-size: 11px; }
+.session-drop {
+  flex: none; display: grid; place-items: center; width: 30px; height: 30px;
+  margin-right: 4px; border: 0; border-radius: 9px;
+  background: transparent; color: #9a939f; opacity: 0;
+}
+.session-row:hover .session-drop,
+.session-row.active .session-drop,
+.session-drop:focus-visible { opacity: 1; }
+.session-drop:hover { color: var(--danger); background: var(--danger-bg); }
+.session-more { display: flex; justify-content: center; }
+.session-empty { display: grid; gap: var(--s2); padding: var(--s4) 0; color: var(--muted); }
+.session-foot { margin-top: auto; padding-top: var(--s3); border-top: 1px solid var(--line); color: var(--muted); }
+@keyframes session-slide { from { transform: translateX(-12px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes session-fade { from { opacity: 0; } to { opacity: 1; } }
+/* 触屏没有 hover，删除按钮必须常驻 */
+@media (hover: none) {
+  .session-drop { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-drawer, .session-scrim { animation: none; }
+}
