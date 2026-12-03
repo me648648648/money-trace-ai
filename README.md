@@ -83,6 +83,7 @@ AI 是可选增强：规则解析认不出的字段才交给模型；模型失�
 | `tests/` | 全组 | 单元与路由测试，`python -m unittest discover` 运行 |
 | `tools/` | 全组 | 自测辅助脚本（预检、假云端）与 `seed_demo.py`，不进运行时 |
 | `data/sample/` | 全组 | 示例账单 CSV，配合 `tools/seed_demo.py` 灌入演示数据 |
+| `docs/` | 全组 | 项目文档、五人分工表、演示脚本；答辩 PPT 在 `docs/答辩PPT.pptx` |
 
 ## 数据与备份
 
