@@ -5,6 +5,8 @@ __pycache__/
 *.pyc
 *.pyo
 data/
+# 示例账单随镜像分发，否则容器里没法灌演示数据
+!data/sample/
 .env
 .downloads/
 _old_*/

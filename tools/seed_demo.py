@@ -30,7 +30,13 @@ sys.path.insert(0, str(ROOT))
 
 from backend import db  # noqa: E402  （必须在 sys.path 调整之后导入）
 
-DEFAULT_CSV = ROOT / "data" / "sample" / "示例账单.csv"
+# 示例账单可能出现在两个位置：
+#   本机仓库：data/sample/示例账单.csv
+#   Docker 镜像：/app/sample/示例账单.csv（放在卷外面，才不会被挂载覆盖）
+CSV_CANDIDATES = [
+    ROOT / "data" / "sample" / "示例账单.csv",
+    ROOT / "sample" / "示例账单.csv",
+]
 BASE_YEAR, BASE_MONTH = 2026, 12
 EXPECTED_COLUMNS = ["日期", "类型", "类别", "金额(元)", "商家", "备注"]
 
@@ -72,7 +78,8 @@ def yuan_to_cents(text: str) -> int:
 def read_csv(path: Path) -> list[dict]:
     """读取并校验 CSV，返回统一格式的行（金额已转成分）。"""
     if not path.exists():
-        raise SystemExit(f"找不到示例账单：{path}")
+        tried = "、".join(str(p) for p in CSV_CANDIDATES)
+        raise SystemExit(f"找不到示例账单：{path}\n已尝试：{tried}")
 
     # utf-8-sig：兼容带 BOM 的文件（/api/export 导出的 CSV 就带 BOM）
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -105,11 +112,12 @@ def read_csv(path: Path) -> list[dict]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="导入演示账单到本地账本库")
-    parser.add_argument("--csv", type=Path, default=DEFAULT_CSV, help="示例账单 CSV 路径")
+    parser.add_argument("--csv", type=Path, default=None, help="示例账单 CSV 路径（默认自动查找）")
     parser.add_argument("--dry-run", action="store_true", help="只解析统计，不写库")
     args = parser.parse_args()
 
-    rows = read_csv(args.csv)
+    csv_path = args.csv or next((p for p in CSV_CANDIDATES if p.exists()), CSV_CANDIDATES[0])
+    rows = read_csv(csv_path)
     today = date.today()
     delta_months = (today.year - BASE_YEAR) * 12 + (today.month - BASE_MONTH)
 
