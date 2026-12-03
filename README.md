@@ -68,7 +68,7 @@ AI_ENABLED=0 python -m unittest discover -s tests -t .
 ```
 
 `AI_ENABLED=0` 让模型调用走降级分支，测试结果不依赖网络与密钥。
-2026-12-03 在 main 上实测 44 条全绿。
+2026-12-03 在 main 上实测 65 条全绿（44 条原有 + 21 条真实会话库用例）。
 
 ## 设计要点
 
