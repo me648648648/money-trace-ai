@@ -211,13 +211,43 @@ function button(action,name,symbol='add',className='primary',extra=''){
 function panelHeading(title,note='',action=''){
  return `<div class="card-head"><div><h2>${title}</h2>${note?`<p class="micro">${note}</p>`:''}</div>${action}</div>`;
 }
+/* 导出当前月份的流水 CSV（契约 v5 第 14 条）。
+   请求 GET /api/export?month=YYYY-MM；后端已经处理好 UTF-8 BOM、分转元
+   与非法月份的 400，前端只把响应体转成 Blob 触发下载，不解析 CSV。 */
+async function exportLedgerCsv(){
+ const month=state.month;
+ const trigger=document.querySelector('[data-action="export-csv"]');
+ if(trigger)trigger.disabled=true;
+ try{
+  const response=await fetch('/api/export?month='+encodeURIComponent(month),{cache:'no-store'});
+  if(!response.ok){
+   const data=await response.json().catch(()=>null);
+   throw new Error(typeof data?.detail==='string'?data.detail:'导出失败（HTTP '+response.status+'）');
+  }
+  const blob=await response.blob();
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement('a');
+  link.href=url;
+  link.download='ledger-'+month+'.csv';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+  notify('已导出 '+month+' 的流水 CSV');
+ }catch(error){
+  notify(error.message||'导出失败，请稍后重试');
+ }finally{
+  if(trigger)trigger.disabled=false;
+ }
+}
 function pageHeader(){
  const primaryAction=state.page==='home'?button('focus-home-chat','记一笔','add','primary solid plus-button'):
  state.page==='transactions'?button('add','记一笔','add','primary plus-button'):
  state.page==='budget'?button('budget-edit','设置预算'):'';
  const budgetButton=state.page==='analysis'?button('open-budget','查看预算','budget','secondary'):'';
+ const exportButton=state.page==='transactions'?button('export-csv','导出 CSV','down','secondary'):'';
  const description=pagesDesc[state.page];
- return `<div class="page-head"><div><h1>${pageTitle[state.page]}</h1>${description?`<p>${description}</p>`:''}</div><div class="page-actions">${monthPicker()}${budgetButton}${primaryAction}</div></div>`;
+ return `<div class="page-head"><div><h1>${pageTitle[state.page]}</h1>${description?`<p>${description}</p>`:''}</div><div class="page-actions">${monthPicker()}${exportButton}${budgetButton}${primaryAction}</div></div>`;
 }
 function mobileNav(){
  const link=key=>navButton(key,navItems[key]);
@@ -1224,6 +1254,7 @@ const actions={
  'sample-text':()=>{editor.text='今天午饭 25 元';document.querySelector('#entry-text').value=editor.text;document.querySelector('#entry-text').focus();},
  'parse-text':()=>parseEditor('text'),
  'parse-image':()=>parseEditor('image'),
+ 'export-csv':exportLedgerCsv,
  ask:el=>state.page==='home'?submitHomeChat(el.dataset.question):ask(el.dataset.question)
 };
 document.addEventListener('click',event=>{

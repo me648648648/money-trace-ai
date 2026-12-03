@@ -62,7 +62,7 @@ docker run --rm -v "$(pwd)/data:/app/data" money-trace-ai python tools/seed_demo
 | 流水与预算 | `/api/transactions`、`/api/budget` | 增删查、分类与月度限额，预算超支由后端算 |
 | 统计 | `/api/summary`、`/api/categories`、`/api/trend` | 收支合计、分类构成、近六个月趋势 |
 | 小票识别 | `POST /api/receipt` | multipart 上传，≤5MB，PNG/JPEG/WebP；400 可修、503 服务不可用 |
-| 导出 | `GET /api/export` | 流水 CSV（UTF-8 BOM），可按月过滤 |
+| 导出 | 流水页「导出 CSV」按钮 / `GET /api/export` | 流水 CSV（UTF-8 BOM），按当前月份导出 |
 | 自检 | `/api/health`、`/api/ai/mode` | 只返回模型名与状态，不回传 key / base_url |
 
 AI 是可选增强：规则解析认不出的字段才交给模型；模型失败时自动回落，
