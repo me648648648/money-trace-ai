@@ -1,8 +1,6 @@
 """main.py —— 路由层（组长负责）
 
-v2 · 2026-11-18
-
-接口形状以 contract.py 为准。这一层只做三件事：
+接口契约 v1–v6 累积，形状以 contract.py 为准。这一层只做三件事：
 
     1. 把 HTTP 请求翻译成对 parser / db 的调用；
     2. 做契约里写明「由路由层负责」的事：类别补零、日期补天、limit 夹取；
@@ -10,9 +8,8 @@ v2 · 2026-11-18
 
 这一层不写 SQL，也不做文本解析，那两件事分别在 backend/db.py 和 backend/parser.py。
 
-注意：B 的 parser v2 和 C 的 db v2 交付前，下面的路由调不到对应函数。
-服务能启动（顶层只调了 v1 也有的 db.init_db），但请求会 500。这是预期状态，
-不是路由写错了。等 B、C 合并后逐条联调。
+parser.py、db.py、chat_store.py 均已交付并合入 main；接口预检见
+tools/preflight_check.py（15 项，AI 关闭口径）。
 """
 
 import csv

@@ -22,7 +22,7 @@
     - 数字一律由规则或 db 计算，模型不参与算术。
 
 配置见 .env.example。AI_ENABLED=0 时全部入口短路：/api/parse 与合并前一致，
-/api/query 的 answer 与规则答案逐字一致，/api/receipt 返回 500，
+/api/query 的 answer 与规则答案逐字一致，/api/receipt 返回 503，
 /api/chat 与 /api/chat/stream 走 kind=chat 静态兜底。
 """
 
@@ -1225,7 +1225,7 @@ def ocr_receipt(image_bytes: bytes, mime: str = "", *, today=None, config=None, 
         - 一期只返回一笔：取小票合计金额，配日期、商户、类别；
         - amount 是整数分，禁止用 float 元；
         - 认不出的字段用 None / ""，understood 对应位置 False；
-        - 失败统一 raise AIError，由路由翻译成 500。
+        - 失败统一 raise AIError，由路由按契约 v6 翻译成 400 / 503。
     """
     if not isinstance(image_bytes, (bytes, bytearray)) or not image_bytes:
         raise AIError("图片内容为空")

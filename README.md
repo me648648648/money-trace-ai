@@ -21,9 +21,9 @@ uvicorn backend.main:app --port 8000
 前后端同源：`main.py` 把 `frontend/finora-ai/` 挂在 `/` 和 `/assets`，
 所以不需要配 CORS。
 
-AI 默认关闭，所有功能走规则与数据库。需要开启时在仓库根目录建 `.env`
-（字段见 `.env.example` 与 `docs/部署.md`）。改完 `.env` 必须完整重启服务，
-`--reload` 不会重新读取它。
+AI 默认关闭，所有功能走规则与数据库。需要开启时在仓库根目录把
+`.env.example` 复制成 `.env` 再填值（字段说明见该文件与 `docs/部署.md`）。
+改完 `.env` 必须完整重启服务，`--reload` 不会重新读取它。
 
 ### 演示数据
 
@@ -100,7 +100,7 @@ AI_ENABLED=0 python -m unittest discover -s tests -t .
 ```
 
 `AI_ENABLED=0` 让模型调用走降级分支，测试结果不依赖网络与密钥。
-2026-12-03 在 main 上实测 65 条全绿（44 条原有 + 21 条真实会话库用例）。
+2026-12-04 实测 65 条全绿（44 条原有 + 21 条真实会话库用例）。
 
 服务起来之后，还有一条命令跑接口预检（15 项，只走 HTTP，不碰数据库文件）：
 

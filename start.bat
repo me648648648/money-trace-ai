@@ -3,10 +3,9 @@ chcp 65001 >nul
 title money-trace-ai
 cd /d "%~dp0"
 
-REM 1. 找 Python：优先仓库内 .venv，其次共享 venv，最后系统 python
+REM 1. 找 Python：优先仓库内 .venv，其次系统 python
 set "PY=python"
 if exist "%~dp0.venv\Scripts\python.exe" set "PY=%~dp0.venv\Scripts\python.exe"
-if exist "D:\pycharm\PyCharmMiscProject\project1\.venv\Scripts\python.exe" set "PY=D:\pycharm\PyCharmMiscProject\project1\.venv\Scripts\python.exe"
 
 REM 2. 数据目录和备份目录，不存在就建
 if not exist "data" mkdir "data"
