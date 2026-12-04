@@ -22,7 +22,7 @@ python -m pytest tests -q
 
 | 文件 | 覆盖 |
 | --- | --- |
-| `test_parser_regression.py` | `_B_返工单.md` 第 7 节 16 条解析验收（today 固定 2026-11-17） |
+| `test_parser_regression.py` | 16 条解析验收（原 B 返工单第 7 节，today 固定 2026-11-17） |
 | `test_kind_golden.py` | 三档判定黄金集：a=`rule.amount` / b=`model.plan` / c=`rule.question`·`fallback` |
 | `test_sse_direct.py` | 直调 `chat_stream.chat_events()`：事件顺序、降级、数字护栏、断流不发 done、轮次累加 |
 

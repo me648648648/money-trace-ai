@@ -53,15 +53,10 @@ frontend/finora-ai/
 │   ├── js/ai-mode.js           # AI 模式徽标与设置
 │   ├── js/sessions.js          # 会话历史抽屉与回放
 │   └── images/                 # 背景、贴纸与吉祥物
-├── Finora-AI-Preview.html      # 早期离线单文件演示（见下）
 ├── ASSETS.md                   # 图片来源与分发说明
 ├── SECURITY.md                 # 数据边界与问题报告
 └── LICENSE                     # MIT
 ```
-
-`Finora-AI-Preview.html` 是早期没有后端时的离线演示，内置示例账本、
-使用 `localStorage`，与当前实现无关。不要用它录真实数据，也不要拿它判断
-线上行为；当前前端以 `index.html` + `assets/` 为准。
 
 ## 检查与发布
 

@@ -1002,7 +1002,7 @@ def merge_suggestion(text, parsed, suggestion, *, today, categories, income,
                      extract_amount, flag_policy="safe", day_evidence=None):
     """把模型建议并进 parsed，返回新 dict，不修改传入对象。
 
-    硬约束（_AI接入说明.md 第 3.4 节）：
+    硬约束（模型建议合并的边界）：
         - understood 为 true 的字段一律不改；
         - amount_text 必须是 text 的子串，换算调用 extract_amount，
           不接受模型算好的数字；
