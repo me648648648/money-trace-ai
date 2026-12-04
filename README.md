@@ -5,6 +5,8 @@
 
 ## 快速开始
 
+环境要求：Python 3.11 及以上（Docker 镜像固定用 3.11），依赖及其最低版本见 `requirements.txt`。
+
 ```bash
 pip install -r requirements.txt
 uvicorn backend.main:app --port 8000
