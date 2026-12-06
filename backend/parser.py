@@ -72,6 +72,11 @@ DATE_RE = re.compile(
 )
 _YMD_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
 _MD_RE = re.compile(r"(\d{1,2})月(\d{1,2})[日号]")
+# 纯月份说法（11月 / 11月份 / 2025年11月）：查账按整月算；记账抠掉它，
+# 否则「11」会被当成金额。后面跟日/号是具体日期，交给 DATE_RE，不在这里吞。
+_MONTH_ONLY_RE = re.compile(
+    r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月份?(?!\s*\d{1,2}\s*[日号])"
+)
 
 _JIAO_RE = re.compile(r"([零〇一二两三四五六七八九十百千万]+)\s*块\s*([零〇一二两三四五六七八九])\s*[毛角]")
 _CHINESE_UNIT_RE = re.compile(r"([零〇一二两三四五六七八九十百千万]+)\s*(?:块|元)")
@@ -166,6 +171,15 @@ def _resolve_range(text, today):
         return (today - timedelta(days=today.weekday())).isoformat(), today.isoformat(), True
     if "今天" in text:
         return today.isoformat(), today.isoformat(), True
+
+    m = _MONTH_ONLY_RE.search(text)
+    if m:
+        month = int(m.group(2))
+        if 1 <= month <= 12:
+            year = int(m.group(1)) if m.group(1) else today.year
+            first = date(year, month, 1)
+            return first.isoformat(), _month_end(first).isoformat(), True
+
     return today.replace(day=1).isoformat(), _month_end(today).isoformat(), False
 
 
@@ -267,7 +281,7 @@ def parse_text(text, today=None):
     today = _as_date(today)
     has_day = bool(DATE_RE.search(text))
     day = _find_date(text, today)
-    amount = _extract_amount(DATE_RE.sub(" ", text))
+    amount = _extract_amount(_MONTH_ONLY_RE.sub(" ", DATE_RE.sub(" ", text)))
 
     if _is_income(text):
         type_ = "income"

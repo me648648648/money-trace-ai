@@ -127,9 +127,29 @@ class ParseTextCases(unittest.TestCase):
         self.assertIsInstance(r["merchant"], str)  # 认不出是空串，不是 None
         self.assertIsInstance(r["amount"], int)
 
+    def test_arabic_month_is_not_amount(self):
+        # 「11月份」的 11 是月份，不是 11 元（中文「十二月份」已有用例覆盖）
+        r = parse_text("11月份花了多少钱", today=TODAY)
+        self.assertIsNone(r["amount"], r)
+        self.assertFalse(r["understood"]["amount"], r)
+
+        r = parse_text("11月份房租 3000", today=TODAY)
+        self.assertEqual(r["amount"], 300000, r)
+
 
 class ParseQuestionCases(unittest.TestCase):
     """parse_question：一句话 → 查询条件。"""
+
+    def test_absolute_month(self):
+        r = parse_question("11月份花了多少钱", today=TODAY)
+        self.assertEqual(r["from"], "2026-11-01", r)
+        self.assertEqual(r["to"], "2026-11-30", r)
+        self.assertTrue(r["understood"]["from"], r)
+
+        r = parse_question("2025年12月消费多少", today=TODAY)
+        self.assertEqual(r["from"], "2025-12-01", r)
+        self.assertEqual(r["to"], "2025-12-31", r)
+        self.assertTrue(r["understood"]["from"], r)
 
     def test_case_06_last_month_is_natural_month(self):
         r = parse_question("上个月吃饭花了多少", today=TODAY)
