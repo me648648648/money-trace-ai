@@ -1,10 +1,10 @@
 # =============================================================================
-# 【现行契约指针 · 2026-12-03】
-# 本文件按时间累积，不是「末尾一节覆盖全文」：v6 只改小票错误码，
-# 并声明其余条款不变；各节末尾另有作废说明。
-# 实现优先级：v6 明确写到的以 v6 为准；v6 未覆盖的，取 v5 → v4 → v3 → v2 → v1
+# 【现行契约指针 · 2026-12-06】
+# 本文件按时间累积，不是「末尾一节覆盖全文」：v7 新增 metric 值 month_ranking、
+# 给 parse_question 加可选月参、补路由词表与「年份/时长不算金额」，其余条款不变。
+# 实现优先级：v7 明确写到的以 v7 为准；v7 未覆盖的，取 v6 → v5 → v4 → v3 → v2 → v1
 # 中最近且未被作废的条款。v6 已作废 v3 第 12 条与 v5 九 B-4。
-# 特别提醒：v1 写「金额一律 float」，v2 起改为整数「分」，v5、v6 继续沿用整数分。
+# 特别提醒：v1 写「金额一律 float」，v2 起改为整数「分」，v5、v6、v7 继续沿用整数分。
 # =============================================================================
 
 """contract.py —— 接口契约（组长维护，谁都不准私自改）
@@ -1378,6 +1378,107 @@ B4.10 四处已拍板的口径（2026-12-01 定稿，PR-1 两文件已按此对�
 6. 旧口径作废
    - v3 第 12 条「500 + detail 的四种情况」整条作废。
    - v5 九 B-4「AI 未开启也是 500，不是 501」作废。
+
+
+============ 契约 v7 · 2026-12-06（按月排行 month_ranking） ============
+
+本节新增一个查询维度：按月分组，回答「哪个月花得最多」。只动四件事：
+metric 枚举、parse_question 的一个可选参数、main.py 的路由词表、解析层
+「年份 / 时长不算金额」的附带修复。其余条款一律不变；与旧节冲突时以本节为准。
+
+1. parse_question 签名（向后兼容的扩展）
+   由  parse_question(text, today=None) -> dict
+   改为 parse_question(text, today=None, month=None) -> dict
+   - month：'YYYY-MM'，调用方当前所在的月份；缺省时取 today 所在月。
+   - 不传 month 的旧调用，行为与返回形状完全不变。
+   - metric 枚举由 "sum" | "count" | "ranking"
+     扩为 "sum" | "count" | "ranking" | "month_ranking"。
+   - 编排层（chat_stream._resolve_range）必须把 default_month 作为 month 传入。
+     现有「default_month 兜底」只对 sum / count / ranking 生效，不得再覆盖
+     month_ranking 的窗口（否则会退化成单月）。
+
+2. 意图识别（parser._detect_metric）
+   月份维度词：哪个月 / 哪个月份 / 每个月 / 每月 / 逐月 / 按月 / 各月 / 月度
+   判定顺序（固定）：COUNT_WORDS → 月份维度词 → RANK_WORDS → sum
+   - 「哪个月花的钱最多」→ month_ranking（月份维度优先于 RANK_WORDS 的「最多」）
+   - 「哪类花最多」→ ranking（既有行为，不得改变）
+   - 「每个月花了几笔」→ count（本版不支持按月笔数，保持既有 count 行为）
+   - 错别字「那个月」不在词表内，不得为兼容它加词；这类句子应落到 chat 兜底。
+
+3. 查询区间（只对 month_ranking 生效）
+   - 窗口 = 末月及其前 5 个自然月，共 6 个自然月，按月份升序。
+   - 末月 = month 参数；没传 month 时用 today 所在月。
+   - 问题里的显式时间说法（11月 / 上个月 / 最近30天）不改变该窗口（本版限制）。
+   - from = 首月 1 日，to = 末月末日（'YYYY-MM-DD'）。
+   - understood.from / understood.to 恒为 false：窗口是推导值，不是用户显式认到的
+     区间（与「默认本月」时 from/to 返回本月、understood 为 false 的口径一致）。
+   - sum / count / ranking 的区间规则一行不改。
+
+4. HTTP 响应（三处必须同一份，禁止各拼各的）
+   涉及：POST /api/query、POST /api/chat 的 kind=query 分支、
+   POST /api/chat/stream 的 done.result。三处都由 chat_stream.query_result 产生。
+
+   understood.metric = "month_ranking"
+   data = {"items": [{"month": "YYYY-MM", "amount": 整数分}, ...]}
+   - items 正好 6 项，按 month 升序；没有记录的月份 amount 填 0（零填充）。
+   - 不返回 amount / count 字段；前端不得读 data.amount。
+   - type：默认 expense；问题含「收入 / 工资 / 进账」等收入词 → income。
+     两种类型的窗口相同，金额各算各的。
+   - 取数用既有的 db.month_summary(month)（6 次轻查询），不新增契约函数。
+
+   answer 一律由规则生成，不调用模型改写（month_ranking 不进护栏分支）：
+   - 有记录："2026-07-01 到 2026-12-31，逐月支出：7 月 0.00 元、8 月 345.00 元、
+     …；最多的是 10 月 2291.00 元。"
+     逐月列表包含全部 6 个月；并列最大时取月份最大的那个（离现在最近）。
+   - 六个月全为 0："2026-07-01 到 2026-12-31 没有支出记录。"
+   - 收入版把「支出」换成「收入」。
+
+   流式事件（/api/chat/stream）：
+   - tool_call.tool = "month_ranking"；args 仍用 {from, to, category, type}。
+   - tool_result.label = "支出月度" / "收入月度"。
+   - tool_result.summary = "7 月 0.00 元、8 月 345.00 元、…"（6 项，不带日期）。
+   - done.result 形状同上。
+
+5. 路由词表（main.py，只有组长改）
+   _QUESTION_WORDS 增补：哪个月 / 哪个月份 / 每个月 / 每月 / 逐月 / 按月 / 各月 / 月度。
+   不要加单独的「最多」：加了会把「那个月…最多」这类错别字句和「哪种花最多」
+   一起拖进查账，前者会被答成类别排行，比 chat 兜底更误导。
+
+6. 前端约定（app.js）
+   - validateQueryResult：metric 白名单加 "month_ranking"。该 metric 下校验
+     data.items 是数组、每项 month 匹配 ^\d{4}-\d{2}$、amount 为非负安全整数；
+     不得再要求 data.amount / data.count。
+   - guardQueryAnswer 不改：month_ranking 没有 data.amount，现有逻辑直接放行。
+   - 展示：metric 的中文名映射里补「month_ranking → 月度排行」，
+     不允许把英文 metric 直接显示在界面上（app.js 的 scope 行）。
+   - items 可渲染成列表，本版不做图。
+
+7. 附带修复（parser，与本节同批合入）
+   抽取金额前，按顺序抠掉四类片段，顺序不许换：
+     1) DATE_RE（既有）
+     2) _MONTH_ONLY_RE（已合入的绝对月份，如「11月份」）
+     3) 年份：\d{4}\s*年(?:中|内|底|初|末|份|全年)?        —— 新
+     4) 时长：\d+\s*个月                                    —— 新
+   没有这一条，「2026年中 那个月花的钱最多」会把 2026 记成 2026 元并生成假草稿。
+   回归：「2026年 工资 8000」→ 800000 分；「报了12个月的健身卡 3000」→ 300000 分；
+        「11月份房租 3000」→ 300000 分。
+
+8. 归属与截止
+   - contract.py、main.py：组长。
+   - parser.py + tests/test_parser_regression.py：B（许温欣）。
+   - chat_stream.py + 相关测试：组长。
+   - app.js：A（甘文棣）。
+   - 截止 2026-12-06 24:00 合入 main。任一层没完成，本条整体视为未完成：
+     在项目文档「三、未完成的部分及原因」补一条，演示与答辩避开该功能；
+     不得只合一半（前端会因形状校验直接报错）。
+
+9. 验收（最少这些）
+   - parser：哪个月 / 每个月 / 逐月 → month_ranking；哪类最多 → ranking；
+     每个月几笔 → count；年份与 N个月 不当金额（第 7 节三条回归）。
+   - API：三处响应同形；items 6 项、升序、零填充；末月 = 传入 month；
+     全 0 文案；并列最大取最近月。
+   - 流式：tool / label / summary 正确，且不调用模型。
+   - 前端：validateQueryResult 接受 month_ranking、拒绝坏 item；页面不出现英文 metric。
 
 
 """
