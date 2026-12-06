@@ -72,10 +72,11 @@ DATE_RE = re.compile(
 )
 _YMD_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
 _MD_RE = re.compile(r"(\d{1,2})月(\d{1,2})[日号]")
-# 纯月份说法（11月 / 11月份 / 2025年11月）：查账按整月算；记账抠掉它，
+# 纯月份说法（11月 / 11月份 / 十一月 / 2025年11月）：查账按整月算；记账抠掉它，
 # 否则「11」会被当成金额。后面跟日/号是具体日期，交给 DATE_RE，不在这里吞。
 _MONTH_ONLY_RE = re.compile(
-    r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月份?(?!\s*\d{1,2}\s*[日号])"
+    r"(?:(\d{4})\s*年\s*)?(?:(\d{1,2})|(十[一二]?|[一二三四五六七八九]))\s*月份?"
+    r"(?!\s*(?:\d{1,2}|[一二三四五六七八九十]{1,3})\s*[日号])"
 )
 
 _JIAO_RE = re.compile(r"([零〇一二两三四五六七八九十百千万]+)\s*块\s*([零〇一二两三四五六七八九])\s*[毛角]")
@@ -174,8 +175,8 @@ def _resolve_range(text, today):
 
     m = _MONTH_ONLY_RE.search(text)
     if m:
-        month = int(m.group(2))
-        if 1 <= month <= 12:
+        month = int(m.group(2)) if m.group(2) else cn_to_int(m.group(3))
+        if month and 1 <= month <= 12:
             year = int(m.group(1)) if m.group(1) else today.year
             first = date(year, month, 1)
             return first.isoformat(), _month_end(first).isoformat(), True

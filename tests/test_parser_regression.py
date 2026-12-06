@@ -136,6 +136,9 @@ class ParseTextCases(unittest.TestCase):
         r = parse_text("11月份房租 3000", today=TODAY)
         self.assertEqual(r["amount"], 300000, r)
 
+        r = parse_text("十一月房租 3000", today=TODAY)
+        self.assertEqual(r["amount"], 300000, r)
+
 
 class ParseQuestionCases(unittest.TestCase):
     """parse_question：一句话 → 查询条件。"""
@@ -150,6 +153,16 @@ class ParseQuestionCases(unittest.TestCase):
         self.assertEqual(r["from"], "2025-12-01", r)
         self.assertEqual(r["to"], "2025-12-31", r)
         self.assertTrue(r["understood"]["from"], r)
+
+        # 中文数字月份：十一月 / 十二月份
+        r = parse_question("十一月花了多少钱", today=TODAY)
+        self.assertEqual(r["from"], "2026-11-01", r)
+        self.assertEqual(r["to"], "2026-11-30", r)
+        self.assertTrue(r["understood"]["from"], r)
+
+        r = parse_question("十二月份花了多少", today=TODAY)
+        self.assertEqual(r["from"], "2026-12-01", r)
+        self.assertEqual(r["to"], "2026-12-31", r)
 
     def test_case_06_last_month_is_natural_month(self):
         r = parse_question("上个月吃饭花了多少", today=TODAY)
