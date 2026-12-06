@@ -59,6 +59,14 @@ class A档RuleAmount(IsolatedCase):
         self.assertEqual(result, ("query", "model.plan"))
         self.assertEqual(len(seen), 1)
 
+    def test_advice_question_with_amount_is_not_draft(self):
+        # 组员实测：句子含金额但不是记账（「…五万收入…怎么存钱」），
+        # 不能被 a 档吞成草稿（否则生成一笔假流水）。应交给模型判断。
+        seen = []
+        result = _kind("我要买一辆比亚迪每个月五万收入我可以怎么存钱", _plan("chat", seen))
+        self.assertEqual(result, ("chat", "model.plan"))
+        self.assertEqual(len(seen), 1, "应交给模型，而不是直接出草稿")
+
 
 class B档ModelPlan(IsolatedCase):
     """没有确定的金额信号 → 交给模型路由。"""
